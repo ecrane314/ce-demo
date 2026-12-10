@@ -45,7 +45,7 @@ def requests_vertex(token):
         data = {
             "contents": {
                 "role": "user",
-                "parts": [{"text": "In one sentence, explain vector databases."}]
+                "parts": [{"text": "In three to five sentences, explain vector databases and knowledge graphs and their role in RAG."}]
             }
         }
 
