@@ -7,14 +7,14 @@
  - Build source will be zipped and copied as is to a GCS bucket
  - Function build artifacts will live in separate bucket
   gcloud functions deploy redact_gcs --region us-central1 --service-account \
-        <svc@account.com> --trigger-bucket dlp-inbound --runtime python38
+        <svc@account.com> --trigger-bucket dlp-inbound --runtime python312
 - https://cloud.google.com/functions/docs/calling/storage
 
-- To deploy your function, run something like `gcloud functions deploy hello_get --region=us-central1 --runtime=python39 --trigger-http --ingress-settings=internal-and-gclb --allow-unauthenticated`
+- To deploy your function, run something like `gcloud functions deploy hello_get --region=us-central1 --runtime=python312 --trigger-http --ingress-settings=internal-and-gclb --allow-unauthenticated`
 
 - `ingress_settings=all` may be restricted by your GCP Org admins. Try internal-and-gclb
  The allow unauthenticated is optional.
 
 ## [Functions Framework](https://pypi.org/project/functions-framework/)
-Run main.py locally by pip installing functions-framework, and running
-`functions_framework --target hello_get --debug`
+Run main.py locally by installing dependencies (`pip install -r requirements.txt`), and running
+`functions-framework --target hello_get --debug`

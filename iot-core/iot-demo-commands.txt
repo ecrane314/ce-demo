@@ -1,3 +1,5 @@
+# NOTE: Google Cloud IoT Core was retired in August 2023; kept for historical reference.
+
 1
 gcloud services enable cloudiot.googleapis.com
 gcloud services enable pubsub.googleapis.com  #or pubsublite
@@ -31,7 +33,7 @@ source env/bin/activate
 source ce-demo/iot-core/config.sh
 
 git clone https://github.com/GoogleCloudPlatform/python-docs-samples.git
-cd, pip install -r requirements
+cd python-docs-samples/iot/api-client/mqtt_example && pip install -r requirements.txt
 cp private key .
 curl https://pki.goog/roots.pem > roots.pem
 ===============

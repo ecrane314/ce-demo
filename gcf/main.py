@@ -25,7 +25,7 @@ gcloud functions deploy --region us-central1
 #import sys
 import functions_framework
 
-from flask import escape
+from markupsafe import escape
 
 @functions_framework.http
 def hello_get(request):

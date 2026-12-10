@@ -9,14 +9,13 @@ curl https://bootstrap.pypa.io/get-pip.py -o get-pip.py
 python get-pip.py [--user]
 
 # virtualenv install + packages
-pip install virtualenv [--user]
-virtualenv env
+python3 -m venv env
 source env/bin/activate
-pip install pydub, gdebi, ffmpeg
+pip install pydub
 
-#ffmpeg if necessary
-python unzip script installed via wget
-http://http.us.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_3.2.10-1~deb9u1_amd64.deb
+# Install ffmpeg via system package manager if necessary
+# macOS: brew install ffmpeg
+# Debian/Ubuntu: sudo apt-get install ffmpeg
 
 #Install Client Libraries [--user]
 pip install --upgrade google-cloud-storage \

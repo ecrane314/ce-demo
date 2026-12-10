@@ -10,7 +10,7 @@
 	Dependency manager language specific. pip, npm, etc
 	Use virtualenv for python
 	dev machine: pip freeze > requirements.txt
-	execution environmnt: pip install -r requirements.txt
+	execution environment: pip install -r requirements.txt
 
 3 Configuration stored in the environment
 	config is likely to change between deploys dev stage prod
