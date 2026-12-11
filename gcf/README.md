@@ -16,5 +16,5 @@
  The allow unauthenticated is optional.
 
 ## [Functions Framework](https://pypi.org/project/functions-framework/)
-Run main.py locally by installing dependencies (`pip install -r requirements.txt`), and running
+Run main.py locally by installing dependencies (`pip install -r ../requirements.txt`), and running
 `functions-framework --target hello_get --debug`

@@ -1,1 +1,24 @@
+# Vertex AI / Gemini / ADK (vertex/)
 google-genai
+google-cloud-aiplatform[adk,agent_engines]>=1.112.0
+requests
+
+# Google Cloud Client Libraries (dlp/, finops/, logging/, ml-texttospeech/, ml-vision/)
+google-cloud-dlp>=3.1.1
+google-cloud-logging
+google-cloud-pubsub
+google-cloud-storage>=2.0.0
+google-cloud-texttospeech>=2.4.0
+google-cloud-vision
+
+# Cloud Functions (gcf/)
+functions-framework>=3.0.0
+flask
+markupsafe
+
+# Data Science / ML (scikit/)
+scikit-learn
+numpy
+seaborn
+matplotlib
+# Note: matplotlib GUI backends on Linux may require: sudo apt-get install python3-tk

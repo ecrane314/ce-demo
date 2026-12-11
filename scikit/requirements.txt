@@ -1,7 +1,0 @@
-scikit-learn
-numpy
-seaborn
-matplotlib
-
-# Need this for matplotlib graphics tkinter it tk interface. Tk is widgets package
-# sudo apt-get install python3-tk
