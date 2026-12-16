@@ -1,18 +1,31 @@
 #!/usr/bin/env python3
 """
-Home Network Inventory & Vulnerability Visualizer
-=================================================
-Scans a local home network (RFC 1918 private IPv4 subnets) using Nmap, with optional
-additive enrichment from:
+Home Network Inventory & Vulnerability Visualizer (v2)
+======================================================
+Discovers and catalogs devices on a local home network (IPv4 RFC 1918 private
+subnets) using Nmap TCP scanning (top 1000 ports by default, or top 100 with
+`--fast`), with optional additive enrichment from:
   1. arp-scan   : Layer-2 ARP discovery to catch quiet/firewalled IoT devices & MAC vendors
-  2. Nmap NSE   : Service/version detection (-sV) + CVE/vulnerability scripts (vulners/vuln)
-  3. Nuclei     : Safe web/IoT misconfiguration & CVE template checks on HTTP(S) services
-  4. NVD API    : Optional live CVE/CVSS lookup from Nmap CPE strings (passive)
-  5. Baseline   : Built-in home-network hygiene checks (Telnet, FTP, SMB, UPnP, VNC, etc.)
+  2. Nmap NSE   : Service/version detection (-sV) + CVE/vulnerability scripts (vulners/vuln),
+                  expired TLS certificate checks (ssl-cert), http-title, and upnp-info
+  3. Nuclei     : Safe web/IoT misconfiguration, panel, exposure & CVE checks on HTTP(S) ports
+  4. NVD API    : Optional passive CVE/CVSS lookup from Nmap CPE strings (up to 12 unique CPEs)
+  5. Baseline   : Built-in home-network hygiene checks across 22 risky ports (Telnet, FTP,
+                  SMB, RDP, VNC, UPnP, MQTT, exposed databases/Docker/Redis, etc.)
+
+Scope & Safety Guardrails:
+  - Auto-detects the active local IPv4 subnet (using true interface netmask) and default
+    gateway when `--target` is omitted.
+  - Strictly enforces IPv4 RFC 1918 targets (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
+    and rejects subnets broader than /16 to prevent accidental or runaway scans.
+  - TCP-only and IPv4-only: does not scan UDP services, IPv6 hosts, or perform
+    credentialed/router-config audits.
 
 Outputs:
-  - Interactive, self-contained HTML network topology map & remediation dashboard
-  - Structured JSON inventory report
+  - Interactive, self-contained HTML network topology map, device inspector & prioritized
+    remediation dashboard (default: `network_security_map.html`, configurable via `--output`;
+    use `--open` to launch in your default browser)
+  - Structured JSON inventory report (default: `network_inventory.json`, via `--json-out`)
 
 Prerequisites (macOS / Linux):
   - Required for live scans : nmap          (e.g., `brew install nmap`)
@@ -22,14 +35,27 @@ Prerequisites (macOS / Linux):
 
 Privilege Separation Note:
   Run this script as a standard non-admin user. When `--with-arp` or `--os-detect` is
-  requested, only the underlying `arp-scan` / `nmap` subprocesses are invoked via `sudo`
-  (or pre-generated XML/ARP outputs can be ingested), avoiding running Python, NVD HTTP
-  lookups, or browser rendering as root.
+  requested, only the underlying `arp-scan` / `nmap` subprocesses are invoked via `sudo`,
+  avoiding running Python, NVD HTTP lookups, or browser rendering as root.
+
+Key Options:
+  --target CIDR        Private IPv4 RFC 1918 subnet to scan (auto-detected if omitted)
+  --fast               Scan top 100 TCP ports instead of top 1000
+  --with-arp           Enable Layer-2 ARP discovery via `sudo arp-scan`
+  --interface IFACE    Network interface for `arp-scan` (e.g., en0, eth0)
+  --os-detect          Enable Nmap OS fingerprinting (`-O`) via `sudo nmap`
+  --with-nuclei        Run non-destructive Nuclei templates against discovered HTTP(S) ports
+  --nvd-lookup         Query NIST NVD 2.0 API for CVEs matching detected service CPEs
+  --nmap-timeout SEC   Max seconds for Nmap execution (default: 900)
+  --output PATH        Output HTML dashboard path (default: network_security_map.html)
+  --json-out PATH      Output JSON inventory path (default: network_inventory.json)
+  --open               Open the generated HTML dashboard in your default browser
+  --demo               Generate sample reports without running a live network scan
 
 Usage examples:
-  python3 home_network_scanner.py --demo
-  python3 home_network_scanner.py --target 192.168.1.0/24
-  python3 home_network_scanner.py --target 192.168.1.0/24 --with-arp --with-nuclei --nvd-lookup
+  python3 home_network_scanner_v2.py --demo --open
+  python3 home_network_scanner_v2.py --target 192.168.1.0/24 --fast
+  python3 home_network_scanner_v2.py --target 192.168.1.0/24 --with-arp --os-detect --with-nuclei --nvd-lookup --open
 """
 
 from __future__ import annotations
