@@ -7,3 +7,8 @@
 .env
 venv/
 env/
+
+# Network scanner generated outputs (contain sensitive LAN inventory)
+network_inventory.json
+report_data.js
+network_security_map.html

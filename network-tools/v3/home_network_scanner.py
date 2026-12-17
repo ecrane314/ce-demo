@@ -2,16 +2,17 @@
 """
 Home Network Inventory & Vulnerability Visualizer (v3)
 ======================================================
-100% local, offline home-network inventory & vulnerability auditor. Discovers
-and catalogs devices across IPv4 (RFC 1918 private subnets, max /22) and local
+Local-first home-network inventory & vulnerability auditor. Discovers and
+catalogs devices across IPv4 (RFC 1918 private subnets, max /22) and local
 IPv6 neighbors, optionally audits 802.1Q VLAN configuration & segmentation, and
 exports data for a standalone HTML/CSS/JS dashboard (separated from this script).
 
-Zero External / Third-Party Calls:
-  - Uses Nmap's local built-in `vuln` NSE category (no `vulners.com` lookups).
-  - No NIST NVD API calls.
+Offline by Default (Zero WAN Calls Unless `--online` Is Passed):
+  - Uses Nmap's local built-in `vuln` NSE category (never calls `vulners.com`).
+  - Locally extracts `upnp-info` and `http-title` banners (model/firmware clues).
   - Nuclei runs strictly offline with `-ni` (no Interactsh/OAST) and `-duc`
     (no update checks), rate-limited per device.
+  - No external HTTP requests are made unless you explicitly pass `--online`.
 
 Default ("Bare") Run — No Flags Required:
   Running `python3 home_network_scanner.py` with no flags automatically:
@@ -31,18 +32,24 @@ Optional Modes:
   - `--vlan [SPEC]` : Inspects local OS 802.1Q VLAN interfaces and segmentation
                       posture; optionally pass `ID:CIDR[:Name]` pairs to scan
                       additional router-managed VLANs
-  - `--deep`        : Privilege-separated deep enrichment:
+  - `--deep`        : Privilege-separated deep enrichment (still LAN-only):
                       1) `sudo -v` upfront interactive auth
                       2) `sudo arp-scan` (Layer-2 MAC/vendor discovery)
                       3) Unprivileged Nmap `-sV --script vuln` (never as root)
                       4) Minimal `sudo nmap -O` on live IPs only (zero NSE scripts)
                       5) Per-host rate-limited offline `nuclei` (if installed)
+  - `--online`      : Opt-in external vulnerability & lifecycle lookups (sends
+                      ONLY generic product/version CPEs — never IPs, MACs, or
+                      hostnames):
+                      1) NIST NVD 2.0 API (CVEs for exact detected CPE versions)
+                      2) CISA KEV catalog (cached in `~/.cache/homenet_scanner/`
+                         for 7 days; flags actively exploited CVEs as CRITICAL)
+                      3) endoflife.date API (flags EOL / outdated OS & services)
 
 Outputs (written to `--output-dir`, default: `network-tools/v3/`):
-  - `network_inventory.json` : Full structured JSON scan report (all devices,
-                               services, IPv6 addresses, VLANs, and findings)
+  - `network_inventory.json` : Full structured JSON scan report (gitignored)
   - `report_data.js`         : Auto-generated JS wrapper loaded by `dashboard.html`
-                               so it works over `file://` with no web server
+                               so it works over `file://` with no web server (gitignored)
   - `dashboard.html` (+ `dashboard.css`, `dashboard.js`) : Interactive UI
 
 Prerequisites (macOS / Linux):
@@ -62,15 +69,16 @@ Options:
                      router-managed VLANs (e.g. `10:192.168.10.0/24:Main,20:172.16.20.0/24:IoT`)
   --deep             Full privilege-separated enrichment (`sudo arp-scan`,
                      minimal `sudo nmap -O`, offline rate-limited `nuclei`)
+  --online           Opt-in WAN lookups: NIST NVD 2.0, CISA KEV (cached locally),
+                     and endoflife.date (generic product/version strings only)
   --open             Automatically open `dashboard.html` in your default browser
   --output-dir DIR   Custom directory for output files (default: v3 folder)
   --demo             Generate sample IPv4/IPv6/VLAN data without scanning
 
 Usage examples:
   python3 home_network_scanner.py
-  python3 home_network_scanner.py --fast --open
-  python3 home_network_scanner.py --vlan --deep --open
-  python3 home_network_scanner.py --vlan 10:192.168.10.0/24:Main,20:172.16.20.0/24:IoT --open
+  python3 home_network_scanner.py --fast --online --open
+  python3 home_network_scanner.py --vlan --deep --online --open
   python3 home_network_scanner.py --demo --open
 """
 
@@ -91,7 +99,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -117,6 +127,13 @@ NMAP_IPV4_TIMEOUT_SEC = 900
 NMAP_IPV6_TIMEOUT_SEC = 600
 NMAP_OS_DETECT_TIMEOUT_SEC = 180
 ARP_SCAN_TIMEOUT_SEC = 60
+
+# Opt-in `--online` enrichment settings (unused unless `--online` is passed)
+NVD_MAX_CPES = 12
+NVD_RATE_LIMIT_DELAY_SEC = 1.5
+KEV_CACHE_PATH = Path.home() / ".cache" / "homenet_scanner" / "cisa_kev.json"
+KEV_CACHE_MAX_AGE_DAYS = 7
+ONLINE_HTTP_TIMEOUT_SEC = 12
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +273,7 @@ SENSITIVE_LATERAL_PORTS: Set[int] = {
 
 @dataclasses.dataclass
 class Finding:
-    source: str          # "nmap-vuln", "nmap-nse", "hygiene", "nuclei", "ipv6-hygiene", "vlan-audit"
+    source: str          # "nmap-vuln", "nmap-nse", "hygiene", "nuclei", "ipv6-hygiene", "vlan-audit", "nvd-api", "endoflife"
     severity: str        # CRITICAL, HIGH, MEDIUM, LOW, INFO
     title: str
     description: str
@@ -265,6 +282,7 @@ class Finding:
     cve_id: Optional[str] = None
     cvss: Optional[float] = None
     ip_version: str = "ipv4"  # "ipv4", "ipv6", or "network"
+    is_kev: bool = False
 
 
 @dataclasses.dataclass
@@ -302,6 +320,7 @@ class HostRecord:
     ipv6_addresses: List[str] = dataclasses.field(default_factory=list)
     vlan_id: Optional[int] = None
     vlan_name: str = ""
+    firmware_info: List[str] = dataclasses.field(default_factory=list)
     services: List[ServiceInfo] = dataclasses.field(default_factory=list)
     findings: List[Finding] = dataclasses.field(default_factory=list)
 
@@ -1204,7 +1223,10 @@ def parse_nmap_xml(
             if state != "open":
                 continue
 
-            port_num = int(port_el.get("portid", "0"))
+            try:
+                port_num = int(port_el.get("portid", "0"))
+            except ValueError:
+                continue
             proto = port_el.get("protocol", "tcp")
             svc_el = port_el.find("service")
 
@@ -1247,7 +1269,27 @@ def _extract_nse_findings(
     if not output:
         return
 
-    # 1. `ssl-cert` expiration check
+    # 1. `http-title` banner metadata (local only)
+    if script_id == "http-title":
+        title_line = " ".join(ln.strip() for ln in output.splitlines() if ln.strip())
+        lower = title_line.lower()
+        if title_line and "did not follow redirect" not in lower and "site doesn't have a title" not in lower:
+            entry = f"HTTP title (port {port}): {title_line[:120]}"
+            if entry not in host.firmware_info:
+                host.firmware_info.append(entry)
+        return
+
+    # 2. `upnp-info` model / firmware metadata (local only)
+    if script_id == "upnp-info":
+        for raw_ln in output.splitlines():
+            ln = raw_ln.strip()
+            if any(ln.startswith(prefix) for prefix in ("Server:", "Model:", "FriendlyName:", "Manufacturer:")):
+                entry = f"UPnP {ln[:140]}"
+                if entry not in host.firmware_info:
+                    host.firmware_info.append(entry)
+        return
+
+    # 3. `ssl-cert` expiration check
     if script_id == "ssl-cert":
         m = re.search(r"Not valid after:\s+(\d{4}-\d{2}-\d{2})", output)
         if m:
@@ -1323,6 +1365,9 @@ def merge_ipv6_into_hosts(
                     matched.ipv6_addresses.append(addr)
             if not matched.hostname and v6_host.hostname:
                 matched.hostname = v6_host.hostname
+            for fi in v6_host.firmware_info:
+                if fi not in matched.firmware_info:
+                    matched.firmware_info.append(fi)
             matched.services.extend(v6_host.services)
             matched.findings.extend(v6_host.findings)
         elif v6_host.ip not in ip_to_host:
@@ -1504,9 +1549,12 @@ def _extract_host_port_from_url(raw_url: str) -> Tuple[Optional[str], Optional[i
         return None, None
     if "://" not in candidate:
         candidate = f"http://{candidate}"
-    parsed = urllib.parse.urlsplit(candidate)
-    host = parsed.hostname
-    port = parsed.port
+    try:
+        parsed = urllib.parse.urlsplit(candidate)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None, None
     if port is None and parsed.scheme in ("http", "https"):
         port = 443 if parsed.scheme == "https" else 80
     return host, port
@@ -1660,6 +1708,408 @@ def run_nuclei_scan(hosts: List[HostRecord]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Opt-In Online Enrichment (ONLY called when `--online` is passed)
+# Sends ONLY generic product/version CPEs — never IPs, MACs, or hostnames.
+# ---------------------------------------------------------------------------
+
+CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+EOL_API_BASE = "https://endoflife.date/api/v1/products"
+
+# Map lowercase product/OS keywords -> endoflife.date product slug
+EOL_PRODUCT_MAP: Dict[str, str] = {
+    "debian": "debian",
+    "ubuntu": "ubuntu",
+    "openssh": "openssh",
+    "nginx": "nginx",
+    "apache httpd": "apache",
+    "postgresql": "postgresql",
+    "mysql": "mysql",
+    "mariadb": "mariadb",
+    "redis": "redis",
+    "mongodb": "mongodb",
+    "python": "python",
+    "docker": "docker-engine",
+    "mosquitto": "eclipse-mosquitto",
+    "openssl": "openssl",
+    "php": "php",
+    "node.js": "nodejs",
+    "samba": "samba",
+    "proxmox": "proxmox-ve",
+    "openwrt": "openwrt",
+    "pfsense": "pfsense",
+    "opnsense": "opnsense",
+    "synology dsm": "synology-dsm",
+    "macos": "macos",
+}
+
+
+def _parse_cvss_to_severity(cvss: Optional[float]) -> str:
+    if cvss is None:
+        return "INFO"
+    if cvss >= 9.0:
+        return "CRITICAL"
+    if cvss >= 7.0:
+        return "HIGH"
+    if cvss >= 4.0:
+        return "MEDIUM"
+    return "LOW"
+
+
+def _escape_cpe23_component(val: str) -> str:
+    """Escape unquoted punctuation in a CPE 2.2 component for CPE 2.3 formatted strings."""
+    if not val or val in ("*", "-"):
+        return "*"
+    decoded = urllib.parse.unquote(val)
+    return re.sub(r"([^a-zA-Z0-9._-])", r"\\\1", decoded)
+
+
+def _nmap_cpe_to_23(cpe: str) -> Optional[str]:
+    """Convert Nmap CPE 2.2 (cpe:/a:vendor:product:ver[:upd[:ed[:lang]]]) to CPE 2.3."""
+    if cpe.startswith("cpe:2.3:"):
+        return cpe
+    if not cpe.startswith("cpe:/"):
+        return None
+    parts = cpe[5:].split(":")
+    if len(parts) < 4 or not parts[3] or parts[3] in ("*", "-"):
+        return None  # Skip versionless CPEs to avoid noisy false positives
+    part = parts[0] if parts[0] in ("a", "h", "o") else "a"
+    padded = (parts[1:7] + ["*"] * 6)[:6]
+    escaped = [_escape_cpe23_component(p) for p in padded]
+    return f"cpe:2.3:{part}:{':'.join(escaped)}:*:*:*:*"
+
+
+def _query_nvd_cpe(cpe23: str) -> List[Tuple[str, Optional[float], str]]:
+    """Query NIST NVD 2.0 API for up to 5 CVEs matching a generic CPE 2.3 string."""
+    url = f"{NVD_API_URL}?" + urllib.parse.urlencode({"cpeName": cpe23, "resultsPerPage": 5})
+    req = urllib.request.Request(url, headers={"User-Agent": "HomeNetInventoryVisualizer/3.2"})
+    try:
+        with urllib.request.urlopen(req, timeout=ONLINE_HTTP_TIMEOUT_SEC) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        print(f"    [!] NVD lookup skipped for {cpe23}: {exc}", flush=True)
+        return []
+
+    matches: List[Tuple[str, Optional[float], str]] = []
+    for item in data.get("vulnerabilities", []):
+        cve = item.get("cve", {})
+        cve_id = cve.get("id", "")
+        descs = cve.get("descriptions", [])
+        desc = next((d.get("value", "") for d in descs if d.get("lang") == "en"), "")
+        metrics = cve.get("metrics", {})
+        cvss: Optional[float] = None
+        for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+            if key in metrics and metrics[key]:
+                raw_score = metrics[key][0].get("cvssData", {}).get("baseScore")
+                if raw_score is not None:
+                    try:
+                        cvss = float(raw_score)
+                    except (TypeError, ValueError):
+                        cvss = None
+                    break
+        if cve_id and (cvss is None or cvss >= 4.0):
+            matches.append((cve_id, cvss, desc))
+    return matches
+
+
+def enrich_with_nvd_api(hosts: List[HostRecord], max_cpes: int = NVD_MAX_CPES) -> int:
+    """Query NIST NVD 2.0 API for unique versioned CPEs discovered by Nmap `-sV`."""
+    unique_cpes: List[str] = []
+    for host in hosts:
+        for svc in host.services:
+            for cpe in svc.cpes:
+                cpe23 = _nmap_cpe_to_23(cpe)
+                if cpe23 and cpe23 not in unique_cpes:
+                    unique_cpes.append(cpe23)
+
+    if not unique_cpes:
+        print("    [*] No versioned CPE strings detected by Nmap; skipping NVD lookup.")
+        return 0
+
+    to_query = unique_cpes[:max_cpes]
+    print(f"    Querying {len(to_query)} unique CPE(s) against NIST NVD 2.0 (generic product/version only)...", flush=True)
+    seen_cpes: Dict[str, List[Tuple[str, Optional[float], str]]] = {}
+    for idx, cpe23 in enumerate(to_query, start=1):
+        print(f"    [nvd {idx}/{len(to_query)}] {cpe23}", flush=True)
+        seen_cpes[cpe23] = _query_nvd_cpe(cpe23)
+        if idx < len(to_query):
+            time.sleep(NVD_RATE_LIMIT_DELAY_SEC)
+
+    added = 0
+    for host in hosts:
+        existing_cves = {f.cve_id for f in host.findings if f.cve_id}
+        for svc in host.services:
+            for cpe in svc.cpes:
+                cpe23 = _nmap_cpe_to_23(cpe)
+                if not cpe23 or cpe23 not in seen_cpes:
+                    continue
+                for cve_id, cvss, desc in seen_cpes[cpe23]:
+                    if cve_id in existing_cves:
+                        continue
+                    existing_cves.add(cve_id)
+                    score_label = f" (CVSS {cvss:.1f})" if cvss is not None else ""
+                    host.findings.append(
+                        Finding(
+                            source="nvd-api",
+                            severity=_parse_cvss_to_severity(cvss),
+                            title=f"{cve_id}{score_label}",
+                            description=(desc or f"Matched CPE {cpe23} in NIST NVD.")[:260],
+                            remediation="Update the service or device firmware to a version that patches this CVE.",
+                            port=svc.port,
+                            cve_id=cve_id,
+                            cvss=cvss,
+                            ip_version=svc.ip_version,
+                        )
+                    )
+                    added += 1
+
+    print(f"[+] NVD API added {added} CVE finding(s).")
+    return added
+
+
+def _load_cisa_kev_catalog(cache_path: Path = KEV_CACHE_PATH) -> Dict[str, Dict[str, Any]]:
+    """
+    Load CISA Known Exploited Vulnerabilities (KEV) catalog from local cache,
+    refreshing from cisa.gov when missing or older than KEV_CACHE_MAX_AGE_DAYS.
+    """
+    needs_download = True
+    if cache_path.is_file():
+        age_sec = time.time() - cache_path.stat().st_mtime
+        if age_sec < KEV_CACHE_MAX_AGE_DAYS * 86400:
+            needs_download = False
+
+    if needs_download:
+        print(f"    Downloading CISA KEV catalog (cached at {cache_path} for {KEV_CACHE_MAX_AGE_DAYS} days)...", flush=True)
+        req = urllib.request.Request(CISA_KEV_URL, headers={"User-Agent": "HomeNetInventoryVisualizer/3.2"})
+        try:
+            with urllib.request.urlopen(req, timeout=ONLINE_HTTP_TIMEOUT_SEC) as resp:
+                raw_bytes = resp.read()
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_suffix(".tmp")
+            tmp_path.write_bytes(raw_bytes)
+            tmp_path.replace(cache_path)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            print(f"    [!] Could not refresh CISA KEV catalog: {exc}", flush=True)
+            if not cache_path.is_file():
+                return {}
+            print("    [*] Falling back to existing local CISA KEV cache.", flush=True)
+    else:
+        print(f"    Using cached CISA KEV catalog: {cache_path}", flush=True)
+
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        vulns = data.get("vulnerabilities", [])
+        return {str(v.get("cveID", "")): v for v in vulns if v.get("cveID")}
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"    [!] Failed to parse CISA KEV cache: {exc}", flush=True)
+        return {}
+
+
+def enrich_with_cisa_kev(hosts: List[HostRecord], cache_path: Path = KEV_CACHE_PATH) -> int:
+    """Flag any discovered CVE that appears in CISA's Known Exploited Vulnerabilities catalog."""
+    all_cves = {f.cve_id for h in hosts for f in h.findings if f.cve_id}
+    if not all_cves:
+        print("    [*] No CVE IDs found on hosts; skipping CISA KEV cross-reference.")
+        return 0
+
+    kev_map = _load_cisa_kev_catalog(cache_path)
+    if not kev_map:
+        return 0
+
+    matched_count = 0
+    for host in hosts:
+        for finding in host.findings:
+            if not finding.cve_id or finding.cve_id not in kev_map:
+                continue
+            entry = kev_map[finding.cve_id]
+            finding.is_kev = True
+            finding.severity = "CRITICAL"
+            if not finding.title.startswith("[KEV]"):
+                finding.title = f"[KEV] {finding.title}"
+            req_action = str(entry.get("requiredAction", "")).strip()
+            if req_action and "CISA KEV" not in finding.remediation:
+                finding.remediation = f"CISA KEV (actively exploited): {req_action}"
+            matched_count += 1
+
+    print(f"[+] CISA KEV check ({len(kev_map)} catalog entries): {matched_count} actively exploited CVE match(es).")
+    return matched_count
+
+
+def _extract_version_tuple(ver_str: str) -> Tuple[int, ...]:
+    """Extract numeric version tuple (e.g. '8.2p1' -> (8, 2, 1)) for loose comparisons."""
+    nums = re.findall(r"\d+", ver_str)
+    return tuple(int(n) for n in nums[:4]) if nums else ()
+
+
+def _match_eol_product(product_text: str) -> Optional[Tuple[str, str]]:
+    """Return `(matched_label, eol_slug)` if `product_text` matches a known endoflife.date product."""
+    lower = product_text.lower()
+    for keyword, slug in EOL_PRODUCT_MAP.items():
+        if keyword in lower:
+            return keyword, slug
+    return None
+
+
+def _parse_eol_releases(data: Any) -> List[Dict[str, Any]]:
+    """Normalize endoflife.date API v1 or v0 JSON payload into a list of release dicts."""
+    if isinstance(data, list):
+        return [r for r in data if isinstance(r, dict)]
+    if isinstance(data, dict):
+        result = data.get("result")
+        if isinstance(result, dict) and isinstance(result.get("releases"), list):
+            return [r for r in result["releases"] if isinstance(r, dict)]
+        if isinstance(data.get("releases"), list):
+            return [r for r in data["releases"] if isinstance(r, dict)]
+    return []
+
+
+def _query_endoflife(slug: str) -> List[Dict[str, Any]]:
+    """Fetch release lifecycle info from endoflife.date for a single product slug."""
+    url = f"{EOL_API_BASE}/{urllib.parse.quote(slug)}.json"
+    req = urllib.request.Request(url, headers={"User-Agent": "HomeNetInventoryVisualizer/3.2"})
+    try:
+        with urllib.request.urlopen(req, timeout=ONLINE_HTTP_TIMEOUT_SEC) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return _parse_eol_releases(data)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        print(f"    [!] endoflife.date lookup skipped for '{slug}': {exc}", flush=True)
+        return []
+
+
+def _evaluate_eol_release(
+    releases: List[Dict[str, Any]],
+    detected_version: str,
+    today: Optional[dt.date] = None,
+) -> Optional[Tuple[str, str, str]]:
+    """
+    Compare `detected_version` against endoflife.date releases.
+    Returns `(severity, summary_title_suffix, remediation_detail)` or None if up-to-date/unmatched.
+    """
+    if not releases or not detected_version:
+        return None
+    ref_date = today or dt.date.today()
+    m_ver = re.match(r"(\d+(?:\.\d+)*)", detected_version.strip())
+    if not m_ver:
+        return None
+    clean_ver = m_ver.group(1)
+
+    matched_rel: Optional[Dict[str, Any]] = None
+    best_len = -1
+    for rel in releases:
+        cycle = str(rel.get("name") or rel.get("cycle") or "").strip()
+        if not cycle:
+            continue
+        if clean_ver == cycle or clean_ver.startswith(f"{cycle}."):
+            if len(cycle) > best_len:
+                matched_rel = rel
+                best_len = len(cycle)
+
+    if not matched_rel:
+        return None
+
+    # Determine EOL status
+    eol_date_str = str(matched_rel.get("eolFrom") or matched_rel.get("eol") or "").strip()
+    is_eol = False
+    if matched_rel.get("isEol") is True or matched_rel.get("isMaintained") is False:
+        is_eol = True
+    elif isinstance(matched_rel.get("eol"), bool) and matched_rel["eol"] is True:
+        is_eol = True
+    elif re.match(r"^\d{4}-\d{2}-\d{2}$", eol_date_str):
+        try:
+            if dt.date.fromisoformat(eol_date_str) < ref_date:
+                is_eol = True
+        except ValueError:
+            pass
+
+    latest_field = matched_rel.get("latest")
+    latest_in_cycle = str(latest_field.get("name") if isinstance(latest_field, dict) else (latest_field or "")).strip()
+
+    # Find newest overall cycle for upgrade hint
+    newest_cycle = ""
+    if releases:
+        newest_cycle = str(releases[0].get("name") or releases[0].get("cycle") or "").strip()
+
+    if is_eol:
+        since = f" (EOL {eol_date_str})" if re.match(r"^\d{4}-\d{2}-\d{2}$", eol_date_str) else " (EOL)"
+        upgrade = f" Upgrade to a supported release (latest cycle: {newest_cycle})." if newest_cycle else ""
+        return "HIGH", f"End-of-Life{since}", f"Version {detected_version} is no longer receiving security updates.{upgrade}"
+
+    if latest_in_cycle:
+        det_t = _extract_version_tuple(detected_version)
+        lat_t = _extract_version_tuple(latest_in_cycle)
+        if det_t and lat_t and det_t < lat_t:
+            return (
+                "LOW",
+                f"Outdated Patch (latest: {latest_in_cycle})",
+                f"Version {detected_version} is behind latest patch {latest_in_cycle} in its release cycle. Apply updates when convenient.",
+            )
+
+    return None
+
+
+def enrich_with_endoflife(hosts: List[HostRecord]) -> int:
+    """Check recognized OS/service versions against endoflife.date (generic product slug only)."""
+    candidates: List[Tuple[HostRecord, str, str, str, Optional[int], str]] = []
+    slugs_needed: List[str] = []
+
+    for host in hosts:
+        for svc in host.services:
+            if not svc.product or not svc.version:
+                continue
+            hit = _match_eol_product(svc.product)
+            if hit:
+                _kw, slug = hit
+                candidates.append((host, svc.product, svc.version, slug, svc.port, svc.ip_version))
+                if slug not in slugs_needed:
+                    slugs_needed.append(slug)
+
+        if host.os_guess:
+            hit = _match_eol_product(host.os_guess)
+            if hit:
+                _kw, slug = hit
+                m_os_ver = re.search(r"(\d+(?:\.\d+)*)", host.os_guess)
+                if m_os_ver:
+                    candidates.append((host, slug, m_os_ver.group(1), slug, None, "ipv4"))
+                    if slug not in slugs_needed:
+                        slugs_needed.append(slug)
+
+    if not slugs_needed:
+        print("    [*] No recognized endoflife.date OS/service products detected; skipping.")
+        return 0
+
+    print(f"    Checking {len(slugs_needed)} product lifecycle(s) on endoflife.date...", flush=True)
+    cache: Dict[str, List[Dict[str, Any]]] = {}
+    for slug in slugs_needed:
+        print(f"    [eol] {slug}", flush=True)
+        cache[slug] = _query_endoflife(slug)
+
+    added = 0
+    for host, display_name, version, slug, port, ip_ver in candidates:
+        res = _evaluate_eol_release(cache.get(slug, []), version)
+        if not res:
+            continue
+        sev, suffix, rem = res
+        title = f"{display_name} {version} — {suffix}"
+        if any(f.source == "endoflife" and f.title == title for f in host.findings):
+            continue
+        host.findings.append(
+            Finding(
+                source="endoflife",
+                severity=sev,
+                title=title,
+                description=f"Detected {display_name} {version}" + (f" on port {port}" if port else " (OS guess)") + f" checked against endoflife.date ({slug}).",
+                remediation=rem,
+                port=port,
+                ip_version=ip_ver,
+            )
+        )
+        added += 1
+
+    print(f"[+] endoflife.date added {added} EOL/outdated-version finding(s).")
+    return added
+
+
+# ---------------------------------------------------------------------------
 # Demo Dataset (with IPv4, IPv6, and VLAN examples)
 # ---------------------------------------------------------------------------
 
@@ -1682,6 +2132,7 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
             ipv6_addresses=["fe80::a62b:8cff:fe11:2233", "2001:db8:home::1"],
             vlan_id=10,
             vlan_name="Main LAN",
+            firmware_info=["HTTP title (port 80): ASUS Wireless Router RT-AX88U", "UPnP Server: Linux/4.19 UPnP/1.1 MiniUPnPd/2.1"],
             services=[
                 ServiceInfo(53, "tcp", "open", "domain", "dnsmasq", "2.85"),
                 ServiceInfo(80, "tcp", "open", "http", "ASUSWRT Admin"),
@@ -1707,6 +2158,7 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
             ipv6_addresses=["fe80::211:32ff:fe44:5566", "2001:db8:home::12"],
             vlan_id=10,
             vlan_name="Main LAN",
+            firmware_info=["HTTP title (port 80): ASUS Wireless Router RT-AX88U", "UPnP Server: Linux/4.19 UPnP/1.1 MiniUPnPd/2.1"],
             services=[
                 ServiceInfo(22, "tcp", "open", "ssh", "OpenSSH", "8.2p1"),
                 ServiceInfo(445, "tcp", "open", "microsoft-ds", "Samba", "4.15.9"),
@@ -1745,9 +2197,10 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
                 Finding("hygiene", "CRITICAL", "Telnet Service Exposed",
                         "Port 23/tcp (BusyBox telnetd) is open on IPv4.",
                         "Disable Telnet immediately, update camera firmware, and restrict IoT VLAN firewall rules.", port=23),
-                Finding("nmap-vuln", "HIGH", "NSE http-vuln-cve2021-36260 (CVE-2021-36260)",
+                Finding("nmap-vuln", "CRITICAL", "[KEV] NSE http-vuln-cve2021-36260 (CVE-2021-36260)",
                         "Command injection vulnerability in legacy IP camera web server.",
-                        "Upgrade camera firmware immediately or replace unsupported hardware.", port=80, cve_id="CVE-2021-36260"),
+                        "CISA KEV (actively exploited): Upgrade camera firmware immediately or replace unsupported hardware.",
+                        port=80, cve_id="CVE-2021-36260", is_kev=True),
                 Finding("vlan-audit", "MEDIUM", "Cross-VLAN Reachability to IoT Device (VLAN 20)",
                         "Scanner reached sensitive port(s) 23, 80 on VLAN 20 (IoT VLAN). Confirm inter-VLAN firewall policy is intentional.",
                         "Ensure inter-VLAN firewall rules only allow established/related return traffic from IoT to trusted VLANs.",
@@ -1764,6 +2217,7 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
             ipv6_addresses=["fe80::f218:98ff:feaa:bbcc", "fd00:home::35"],
             vlan_id=10,
             vlan_name="Main LAN",
+            firmware_info=["HTTP title (port 80): ASUS Wireless Router RT-AX88U", "UPnP Server: Linux/4.19 UPnP/1.1 MiniUPnPd/2.1"],
             services=[],
             findings=[],
         ),
@@ -1777,6 +2231,7 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
             ipv6_addresses=["fe80::dea6:32ff:fe12:3456", "2001:db8:home::48"],
             vlan_id=10,
             vlan_name="Main LAN",
+            firmware_info=["HTTP title (port 80): ASUS Wireless Router RT-AX88U", "UPnP Server: Linux/4.19 UPnP/1.1 MiniUPnPd/2.1"],
             services=[
                 ServiceInfo(22, "tcp", "open", "ssh", "OpenSSH", "9.2p1"),
                 ServiceInfo(1883, "tcp", "open", "mqtt", "Mosquitto", "2.0.11"),
@@ -1869,6 +2324,7 @@ def build_report_payload(
                 "ipv6_addresses": h.ipv6_addresses,
                 "vlan_id": h.vlan_id,
                 "vlan_name": h.vlan_name,
+                "firmware_info": h.firmware_info,
                 "max_severity": _safe_severity(h.max_severity),
                 "risk_score": h.risk_score,
                 "services": [dataclasses.asdict(s) for s in h.services],
@@ -1960,8 +2416,16 @@ def main() -> int:
         "--deep",
         action="store_true",
         help=(
-            "Privilege-separated deep scan: runs `sudo arp-scan`, unprivileged Nmap `-sV --script vuln`, "
+            "Privilege-separated deep scan (still LAN-only): runs `sudo arp-scan`, unprivileged Nmap `-sV --script vuln`, "
             "minimal `sudo nmap -O` on live IPs only, and offline rate-limited `nuclei` (if installed)."
+        ),
+    )
+    parser.add_argument(
+        "--online",
+        action="store_true",
+        help=(
+            "Opt-in WAN lookups: NIST NVD 2.0 API, CISA KEV catalog (cached locally for 7 days), "
+            "and endoflife.date. Sends ONLY generic product/version strings (never IPs, MACs, or hostnames)."
         ),
     )
     parser.add_argument(
@@ -2042,11 +2506,16 @@ def main() -> int:
         planned_steps.append("Hygiene & risk analysis")
         if args.deep:
             planned_steps.append(f"Offline Nuclei (<= {NUCLEI_RATE_LIMIT_PER_HOST} req/s/host)")
+        if args.online:
+            planned_steps.append("NIST NVD 2.0 CVE lookup")
+            planned_steps.append("CISA KEV cross-reference")
+            planned_steps.append("endoflife.date version check")
 
         print(f"[*] Target subnet : {subnet}" + (f" (gateway: {gateway_ip})" if gateway_ip else ""))
         print(
             f"[*] Scan mode     : {'DEEP' if args.deep else 'STANDARD'}{' (fast)' if args.fast else ''} | "
-            f"IPv6: {'ON' if ipv6_enabled else 'OFF'} | VLAN: {'ON' if vlan_enabled else 'OFF'} | External calls: NONE"
+            f"IPv6: {'ON' if ipv6_enabled else 'OFF'} | VLAN: {'ON' if vlan_enabled else 'OFF'} | "
+            f"External calls: {'NVD + CISA KEV + endoflife.date (--online)' if args.online else 'NONE (LAN-only)'}"
         )
         print(f"[*] Planned steps : {' -> '.join(planned_steps)}")
 
@@ -2115,13 +2584,17 @@ def main() -> int:
             return 1
 
         tools_used.append("nmap-ipv4-vuln")
-        hosts = parse_nmap_xml(
-            xml_data,
-            gateway_ip=gateway_ip,
-            ip_version="ipv4",
-            vlan_id=primary_vlan_id,
-            vlan_name=primary_vlan_name,
-        )
+        try:
+            hosts = parse_nmap_xml(
+                xml_data,
+                gateway_ip=gateway_ip,
+                ip_version="ipv4",
+                vlan_id=primary_vlan_id,
+                vlan_name=primary_vlan_name,
+            )
+        except RuntimeError as exc:
+            print(f"[!] {exc}")
+            return 1
         print(f"[+] IPv4 Nmap discovered {len(hosts)} active host(s).")
 
         # Scan additional VLAN subnets if configured or OS-detected
@@ -2200,7 +2673,11 @@ def main() -> int:
             print(f"[+] IPv6 neighbor discovery found {len(v6_targets)} local IPv6 address(es).")
             if v6_targets:
                 v6_xml = run_nmap_ipv6_scan(ipv6_targets=v6_targets, fast=args.fast)
-                v6_hosts = parse_nmap_xml(v6_xml, ip_version="ipv6") if v6_xml else []
+                try:
+                    v6_hosts = parse_nmap_xml(v6_xml, ip_version="ipv6") if v6_xml else []
+                except RuntimeError as exc:
+                    print(f"[!] Skipping IPv6 XML parse error: {exc}")
+                    v6_hosts = []
                 merge_ipv6_into_hosts(hosts, v6_hosts, ndp_map)
                 tools_used.append("nmap-ipv6-vuln")
             else:
@@ -2230,6 +2707,20 @@ def main() -> int:
             run_nuclei_scan(hosts)
             if shutil.which("nuclei"):
                 tools_used.append("nuclei-offline")
+
+        # Step: Opt-in online enrichment (--online only)
+        if args.online:
+            next_step("Querying NIST NVD 2.0 API for detected CPE versions")
+            enrich_with_nvd_api(hosts)
+            tools_used.append("nvd-api")
+
+            next_step("Cross-referencing CVEs against CISA KEV catalog")
+            enrich_with_cisa_kev(hosts)
+            tools_used.append("cisa-kev")
+
+            next_step("Checking OS & service lifecycles on endoflife.date")
+            enrich_with_endoflife(hosts)
+            tools_used.append("endoflife.date")
 
     payload = build_report_payload(
         subnet=subnet,

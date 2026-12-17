@@ -294,6 +294,18 @@ svg#topology {
   background: rgba(56, 189, 248, 0.12);
 }
 
+.tag-kev {
+  border-color: rgba(255, 71, 87, 0.7);
+  color: #ff8a95;
+  background: rgba(255, 71, 87, 0.2);
+}
+
+.firmware-list {
+  font-size: 0.78rem;
+  color: var(--muted);
+  word-break: break-word;
+}
+
 .kv-grid {
   display: grid;
   grid-template-columns: 115px 1fr;

@@ -63,6 +63,9 @@ function normalizeReport(raw) {
         ? Number(h.vlan_id)
         : null,
       vlan_name: String(h.vlan_name || ""),
+      firmware_info: Array.isArray(h.firmware_info)
+        ? h.firmware_info.map((fi) => String(fi))
+        : [],
       max_severity: safeSev(h.max_severity),
       risk_score: Number.isFinite(Number(h.risk_score)) ? Number(h.risk_score) : 0,
       services: Array.isArray(h.services)
@@ -371,6 +374,7 @@ function renderInspector() {
   const findingsHtml = findingCount
     ? host.findings.map((f) => {
         const fSev = safeSev(f.severity);
+        const kevTag = f.is_kev ? `<span class="tag-pill tag-kev">CISA KEV</span>` : "";
         const vTag = f.ip_version === "ipv6"
           ? `<span class="tag-pill tag-ipv6">IPv6</span>`
           : (f.ip_version === "network" ? `<span class="tag-pill tag-vlan">VLAN</span>` : "");
@@ -378,6 +382,7 @@ function renderInspector() {
           <div class="finding-item b-${fSev}">
             <div class="finding-title">
               <span class="badge sev-${fSev}">${esc(fSev)}</span>
+              ${kevTag}
               ${vTag}
               <span>${esc(f.title)}</span>
               <span class="finding-meta">${esc(f.source)}${f.port ? ` • port ${Number(f.port)}` : ""}</span>
@@ -392,6 +397,10 @@ function renderInspector() {
          <div class="finding-desc">Continue keeping firmware and OS updates enabled.</div>
        </div>`;
 
+  const firmwareRow = host.firmware_info.length
+    ? `<div class="k">Banners / Info</div><div class="mono firmware-list">${host.firmware_info.map((fi) => `<div>${esc(fi)}</div>`).join("")}</div>`
+    : "";
+
   bodyEl.innerHTML = `
     <div class="kv-grid">
       <div class="k">IPv4 / Primary</div><div class="mono">${esc(host.ip)}</div>
@@ -401,6 +410,7 @@ function renderInspector() {
       <div class="k">Vendor</div><div>${esc(host.vendor)}</div>
       <div class="k">OS / Firmware</div><div>${esc(host.os_guess)}</div>
       <div class="k">Device Type</div><div class="device-type-val">${esc(host.device_type)}${host.is_gateway ? " (Default Gateway)" : ""}</div>
+      ${firmwareRow}
     </div>
     <h3 class="section-subhead">Open Services (${serviceCount})</h3>
     <div class="services-wrap">${portsHtml}</div>
