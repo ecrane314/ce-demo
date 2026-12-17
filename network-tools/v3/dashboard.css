@@ -443,3 +443,37 @@ tbody tr:hover {
   color: var(--muted);
   font-size: 0.86rem;
 }
+
+.val-text { color: var(--text); }
+.val-critical { color: var(--critical); }
+.val-high { color: var(--high); }
+.val-medium { color: var(--medium); }
+.val-clean { color: var(--clean); }
+.val-ipv6 { color: var(--ipv6); }
+.val-vlan { color: var(--vlan); }
+.val-muted { color: var(--muted); }
+
+.empty-cell {
+  text-align: center;
+  color: var(--muted);
+  padding: 20px;
+}
+
+.device-type-val {
+  text-transform: uppercase;
+  font-size: 0.8rem;
+}
+
+.services-wrap {
+  margin-bottom: 14px;
+}
+
+.muted-type {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.top-action-cell {
+  max-width: 340px;
+}
+

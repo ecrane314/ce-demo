@@ -1,10 +1,10 @@
 {
-  "schema_version": "3.0",
+  "schema_version": "3.1",
   "subnet": "192.168.10.0/24",
-  "generated_at": "2026-12-16T13:43:59",
+  "generated_at": "2026-12-16T21:20:45",
   "tools_used": [
     "demo-data",
-    "nmap (IPv4+IPv6 simulated)",
+    "nmap-vuln (simulated)",
     "vlan-audit",
     "hygiene-baseline"
   ],
@@ -25,7 +25,7 @@
         "vlan_id": 20,
         "interface": "vlan20",
         "parent_interface": "en0",
-        "subnet": "192.168.20.0/24",
+        "subnet": "172.16.20.0/24",
         "name": "IoT VLAN",
         "source": "user-configured"
       }
@@ -34,14 +34,14 @@
       {
         "severity": "CLEAN",
         "title": "2 VLAN(s) Configured & Segmented",
-        "detail": "Main LAN (VLAN 10) and IoT VLAN (VLAN 20) separate personal devices from smart-home hardware.",
+        "detail": "Main LAN (VLAN 10, 192.168.10.0/24) and IoT VLAN (VLAN 20, 172.16.20.0/24) separate personal devices from smart-home hardware.",
         "remediation": "Verify firewall rules block IoT VLAN from initiating connections into VLAN 10."
       }
     ]
   },
   "hosts": [
     {
-      "ip": "192.168.20.24",
+      "ip": "172.16.20.24",
       "hostname": "garage-cam-01",
       "mac": "C0:56:E3:99:88:77",
       "vendor": "Hangzhou Hikvision Digital",
@@ -54,7 +54,7 @@
       "vlan_id": 20,
       "vlan_name": "IoT VLAN",
       "max_severity": "CRITICAL",
-      "risk_score": 90,
+      "risk_score": 70,
       "services": [
         {
           "port": 23,
@@ -103,14 +103,14 @@
           "ip_version": "ipv4"
         },
         {
-          "source": "nmap-vulners",
-          "severity": "CRITICAL",
-          "title": "CVE-2021-36260 (CVSS 9.8)",
+          "source": "nmap-vuln",
+          "severity": "HIGH",
+          "title": "NSE http-vuln-cve2021-36260 (CVE-2021-36260)",
           "description": "Command injection vulnerability in legacy IP camera web server.",
           "remediation": "Upgrade camera firmware immediately or replace unsupported hardware.",
           "port": 80,
           "cve_id": "CVE-2021-36260",
-          "cvss": 9.8,
+          "cvss": null,
           "ip_version": "ipv4"
         },
         {
@@ -421,7 +421,26 @@
       ]
     },
     {
-      "ip": "192.168.20.60",
+      "ip": "192.168.10.35",
+      "hostname": "macbook-pro.local",
+      "mac": "F0:18:98:AA:BB:CC",
+      "vendor": "Apple, Inc.",
+      "os_guess": "macOS 15",
+      "device_type": "computer",
+      "is_gateway": false,
+      "ipv6_addresses": [
+        "fe80::f218:98ff:feaa:bbcc",
+        "fd00:home::35"
+      ],
+      "vlan_id": 10,
+      "vlan_name": "Main LAN",
+      "max_severity": "CLEAN",
+      "risk_score": 0,
+      "services": [],
+      "findings": []
+    },
+    {
+      "ip": "172.16.20.60",
       "hostname": "livingroom-tv.local",
       "mac": "3C:A0:67:77:66:55",
       "vendor": "LG Electronics",
@@ -448,25 +467,6 @@
           "ip_version": "ipv4"
         }
       ],
-      "findings": []
-    },
-    {
-      "ip": "192.168.10.35",
-      "hostname": "macbook-pro.local",
-      "mac": "F0:18:98:AA:BB:CC",
-      "vendor": "Apple, Inc.",
-      "os_guess": "macOS 15",
-      "device_type": "computer",
-      "is_gateway": false,
-      "ipv6_addresses": [
-        "fe80::f218:98ff:feaa:bbcc",
-        "fd00:home::35"
-      ],
-      "vlan_id": 10,
-      "vlan_name": "Main LAN",
-      "max_severity": "CLEAN",
-      "risk_score": 0,
-      "services": [],
       "findings": []
     }
   ]

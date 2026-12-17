@@ -2,82 +2,76 @@
 """
 Home Network Inventory & Vulnerability Visualizer (v3)
 ======================================================
-Discovers and catalogs devices on a local home network (IPv4 RFC 1918 private
-subnets and optional local IPv6 neighbors/prefixes), inspects local 802.1Q VLAN
-configuration & segmentation, and outputs data for a standalone HTML/CSS/JS
-dashboard (separated from this Python script).
+100% local, offline home-network inventory & vulnerability auditor. Discovers
+and catalogs devices across IPv4 (RFC 1918 private subnets, max /22) and local
+IPv6 neighbors, optionally audits 802.1Q VLAN configuration & segmentation, and
+exports data for a standalone HTML/CSS/JS dashboard (separated from this script).
 
-Capabilities & Enrichment:
-  1. Nmap IPv4   : TCP service/version detection (-sV, top 1000 ports or top 100 with
-                   --fast), CVE/vulnerability scripts (vulners/vuln), expired TLS cert
-                   checks (ssl-cert), http-title, and upnp-info
-  2. IPv6 Audit  : Optional local IPv6 neighbor discovery (NDP cache + Nmap multicast),
-                   Nmap -6 service/vuln scanning, MAC correlation with IPv4 hosts,
-                   Global Unicast Address (GUA) exposure checks, and IPv4/IPv6 firewall
-                   asymmetry detection (`--scan-ipv6`, `--ipv6-target`)
-  3. VLAN Config : Optional local 802.1Q VLAN interface detection (`--detect-vlans`),
-                   multi-VLAN subnet scanning & tagging (`--vlans`), and flat-network /
-                   cross-VLAN segmentation hygiene checks (`--expected-vlans`)
-  4. arp-scan    : Optional Layer-2 ARP discovery to catch quiet/firewalled IoT devices
-                   & MAC vendors (`--with-arp`)
-  5. Nuclei      : Optional non-destructive web/IoT misconfiguration, panel, exposure &
-                   CVE checks on discovered HTTP(S) ports (`--with-nuclei`)
-  6. NVD API     : Optional passive CVE/CVSS lookup from Nmap CPE strings (up to 12
-                   unique CPEs, `--nvd-lookup`)
-  7. Baseline    : Built-in home-network hygiene checks across 22 risky ports (Telnet,
-                   FTP, SMB, RDP, VNC, UPnP, MQTT, exposed databases/Docker/Redis, etc.)
+Zero External / Third-Party Calls:
+  - Uses Nmap's local built-in `vuln` NSE category (no `vulners.com` lookups).
+  - No NIST NVD API calls.
+  - Nuclei runs strictly offline with `-ni` (no Interactsh/OAST) and `-duc`
+    (no update checks), rate-limited per device.
 
-Scope & Safety Guardrails:
-  - Auto-detects the active local IPv4 subnet (using true interface netmask) and default
-    gateway when `--target` is omitted.
-  - Strictly enforces IPv4 RFC 1918 targets (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
-    and rejects IPv4 subnets broader than /16.
-  - IPv6 scanning only targets discovered local neighbors or explicit IPv6 prefixes
-    narrower than or equal to /120 to prevent impossible /64 scans.
-  - TCP-only port scanning: does not scan UDP services or perform authenticated router
-    configuration audits.
+Default ("Bare") Run — No Flags Required:
+  Running `python3 home_network_scanner.py` with no flags automatically:
+  1. Auto-detects your active local IPv4 subnet (true netmask across 10.x,
+     172.16-31.x, or 192.168.x; narrows to /24 if auto-detected mask > /22)
+  2. Runs unprivileged Nmap IPv4 scan (-sV, top 1000 TCP ports, local `vuln`,
+     `ssl-cert`, `http-title`, `upnp-info`) with live 15s progress updates
+  3. Reads the local OS ARP cache (no sudo) to populate MAC addresses
+  4. Discovers local IPv6 neighbors (NDP) and runs unprivileged Nmap `-6`,
+     correlating IPv6 addresses onto IPv4 hosts by MAC
+  5. Runs built-in hygiene checks (22 risky ports) + IPv6 checks (Global Unicast
+     exposure without NAT & IPv4/IPv6 firewall asymmetry)
+  6. Writes `network_inventory.json` and `report_data.js` and prints the link to
+     `dashboard.html`
 
-Outputs (separated from Python):
-  - `dashboard.html`, `dashboard.css`, `dashboard.js` : Standalone interactive dashboard
-  - `report_data.js`         : Generated JS data bundle loaded by `dashboard.html` (works
-                               directly via `file://` with no local web server required)
-  - `network_inventory.json` : Structured JSON inventory report (can also be loaded via
-                               the dashboard's "Load JSON" button)
+Optional Modes:
+  - `--vlan [SPEC]` : Inspects local OS 802.1Q VLAN interfaces and segmentation
+                      posture; optionally pass `ID:CIDR[:Name]` pairs to scan
+                      additional router-managed VLANs
+  - `--deep`        : Privilege-separated deep enrichment:
+                      1) `sudo -v` upfront interactive auth
+                      2) `sudo arp-scan` (Layer-2 MAC/vendor discovery)
+                      3) Unprivileged Nmap `-sV --script vuln` (never as root)
+                      4) Minimal `sudo nmap -O` on live IPs only (zero NSE scripts)
+                      5) Per-host rate-limited offline `nuclei` (if installed)
+
+Outputs (written to `--output-dir`, default: `network-tools/v3/`):
+  - `network_inventory.json` : Full structured JSON scan report (all devices,
+                               services, IPv6 addresses, VLANs, and findings)
+  - `report_data.js`         : Auto-generated JS wrapper loaded by `dashboard.html`
+                               so it works over `file://` with no web server
+  - `dashboard.html` (+ `dashboard.css`, `dashboard.js`) : Interactive UI
 
 Prerequisites (macOS / Linux):
   - Required for live scans : nmap          (e.g., `brew install nmap`)
-  - Optional additive tools : arp-scan      (e.g., `brew install arp-scan`)
-                              nuclei        (e.g., `brew install nuclei`)
-  - Python 3.9+ (uses only the Python standard library — no pip installs required)
+  - Optional (`--deep`)     : arp-scan      (e.g., `brew install arp-scan`)
+                              nuclei        (e.g., `brew install nuclei`
+                                             then run `nuclei -ut` once to cache
+                                             templates locally for offline use)
+  - Python 3.9+ (uses only the Python standard library — zero pip installs)
 
-Privilege Separation Note:
-  Run this script as a standard non-admin user. When `--with-arp` or `--os-detect` is
-  requested, only the underlying `arp-scan` / `nmap` subprocesses are invoked via `sudo`,
-  avoiding running Python, NVD HTTP lookups, or browser rendering as root.
-
-Key Options:
-  --target CIDR          Private IPv4 RFC 1918 subnet to scan (auto-detected if omitted)
-  --fast                 Scan top 100 TCP ports instead of top 1000
-  --scan-ipv6            Discover and scan local IPv6 neighbors for open services & issues
-  --ipv6-target TARGET   Explicit IPv6 host or small prefix (<= /120) to include in scan
-  --detect-vlans         Inspect local OS 802.1Q VLAN interfaces and segmentation posture
-  --vlans SPEC           Comma-separated VLAN specs: ID:CIDR[:Name] (e.g. 10:192.168.10.0/24:Main,20:192.168.20.0/24:IoT)
-  --expected-vlans IDS   Comma-separated expected VLAN IDs to validate presence (e.g. 10,20)
-  --with-arp             Enable Layer-2 ARP discovery via `sudo arp-scan`
-  --interface IFACE      Network interface for `arp-scan` / IPv6 link-local scope (e.g. en0)
-  --os-detect            Enable Nmap OS fingerprinting (`-O`) via `sudo nmap`
-  --with-nuclei          Run non-destructive Nuclei templates against HTTP(S) endpoints
-  --nvd-lookup           Query NIST NVD 2.0 API for CVEs matching detected service CPEs
-  --nmap-timeout SEC     Max seconds per Nmap invocation (default: 900)
-  --output-dir DIR       Directory for dashboard & report files (default: v3 script folder)
-  --json-out PATH        Optional custom path for the JSON inventory report
-  --open                 Open `dashboard.html` in your default browser after generation
-  --demo                 Generate sample data (with IPv4, IPv6, and VLAN examples) without scanning
+Options:
+  --target CIDR      Override auto-detected private IPv4 subnet (max /22)
+  --fast             Faster scan (top 100 TCP ports instead of top 1000)
+  --no-ipv6          Skip IPv6 neighbor discovery and scanning (IPv4 only)
+  --vlan [SPEC]      Audit VLAN config & segmentation. Bare `--vlan` inspects OS
+                     802.1Q interfaces; pass `ID:CIDR[:Name],...` to also scan
+                     router-managed VLANs (e.g. `10:192.168.10.0/24:Main,20:172.16.20.0/24:IoT`)
+  --deep             Full privilege-separated enrichment (`sudo arp-scan`,
+                     minimal `sudo nmap -O`, offline rate-limited `nuclei`)
+  --open             Automatically open `dashboard.html` in your default browser
+  --output-dir DIR   Custom directory for output files (default: v3 folder)
+  --demo             Generate sample IPv4/IPv6/VLAN data without scanning
 
 Usage examples:
+  python3 home_network_scanner.py
+  python3 home_network_scanner.py --fast --open
+  python3 home_network_scanner.py --vlan --deep --open
+  python3 home_network_scanner.py --vlan 10:192.168.10.0/24:Main,20:172.16.20.0/24:IoT --open
   python3 home_network_scanner.py --demo --open
-  python3 home_network_scanner.py --target 192.168.1.0/24 --fast --detect-vlans --scan-ipv6
-  python3 home_network_scanner.py --detect-vlans --vlans 10:192.168.10.0/24:Main,20:192.168.20.0/24:IoT --scan-ipv6 --with-arp --open
 """
 
 from __future__ import annotations
@@ -91,16 +85,38 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+# ---------------------------------------------------------------------------
+# User-Tunable Configuration
+# ---------------------------------------------------------------------------
+
+# Maximum allowed IPv4 subnet size (/22 = 1,024 addresses) across RFC 1918 ranges
+MAX_IPV4_PREFIX_LEN = 22
+
+# Nuclei per-device rate limit (requests/second). Start conservative at 10;
+# ramp up (e.g. 25 or 50) once confirmed your local gear handles it cleanly.
+NUCLEI_RATE_LIMIT_PER_HOST = 10
+NUCLEI_CONCURRENCY = 5
+NUCLEI_HOST_TIMEOUT_SEC = 120
+
+# Live progress & timeout settings
+NMAP_STATS_INTERVAL = "15s"
+NMAP_IPV4_TIMEOUT_SEC = 900
+NMAP_IPV6_TIMEOUT_SEC = 600
+NMAP_OS_DETECT_TIMEOUT_SEC = 180
+ARP_SCAN_TIMEOUT_SEC = 60
 
 
 # ---------------------------------------------------------------------------
@@ -115,10 +131,7 @@ RFC1918_NETWORKS = (
     ipaddress.IPv4Network("192.168.0.0/16"),
 )
 
-IPV6_LOCAL_NETWORKS = (
-    ipaddress.IPv6Network("fe80::/10"),  # Link-local
-    ipaddress.IPv6Network("fc00::/7"),   # Unique Local Address (ULA)
-)
+IFACE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 
 # Built-in home-network hygiene rules for commonly risky open ports/services
 RISKY_PORTS: Dict[int, Tuple[str, str, str]] = {
@@ -243,7 +256,7 @@ SENSITIVE_LATERAL_PORTS: Set[int] = {
 
 @dataclasses.dataclass
 class Finding:
-    source: str          # "nmap-vulners", "nmap-vuln", "nmap-nse", "hygiene", "nvd-api", "nuclei", "ipv6-hygiene", "vlan-audit"
+    source: str          # "nmap-vuln", "nmap-nse", "hygiene", "nuclei", "ipv6-hygiene", "vlan-audit"
     severity: str        # CRITICAL, HIGH, MEDIUM, LOW, INFO
     title: str
     description: str
@@ -305,6 +318,178 @@ class HostRecord:
 
 
 # ---------------------------------------------------------------------------
+# Subprocess Streaming & Privilege Helpers
+# ---------------------------------------------------------------------------
+
+def _resolve_sudo_bin() -> Optional[str]:
+    """Prefer /usr/bin/sudo to avoid PATH-hijacked sudo wrappers."""
+    if os.path.isfile("/usr/bin/sudo") and os.access("/usr/bin/sudo", os.X_OK):
+        return "/usr/bin/sudo"
+    return shutil.which("sudo")
+
+
+def _validate_privileged_bin(bin_path: str) -> str:
+    """
+    Validate a resolved binary before passing it to `sudo`.
+    Keeps Homebrew/Conda/Nix/venv PATH resolution working, while rejecting
+    relative paths and world-writable binaries or parent directories.
+    """
+    p = Path(bin_path)
+    if not p.is_absolute():
+        raise RuntimeError(f"Refusing to elevate relative binary path: {bin_path}")
+    resolved = p.resolve()
+    try:
+        file_mode = resolved.stat().st_mode
+        dir_mode = resolved.parent.stat().st_mode
+    except OSError as exc:
+        raise RuntimeError(f"Cannot inspect binary '{resolved}' before sudo: {exc}") from exc
+
+    if file_mode & stat.S_IWOTH:
+        raise RuntimeError(f"Refusing to elevate world-writable binary: {resolved}")
+    if dir_mode & stat.S_IWOTH:
+        raise RuntimeError(f"Refusing to elevate binary in world-writable directory: {resolved.parent}")
+
+    return str(resolved)
+
+
+def _preauth_sudo() -> bool:
+    """Interactively validate sudo credentials once upfront so prompts never hang."""
+    if os.geteuid() == 0:
+        return True
+    sudo_bin = _resolve_sudo_bin()
+    if not sudo_bin:
+        print("[!] `sudo` not found; privileged steps (--deep arp-scan / OS detect) will run unprivileged or skip.")
+        return False
+    print(f"[*] Authenticating `sudo` upfront via {sudo_bin} (only used for arp-scan and minimal nmap -O)...")
+    try:
+        proc = subprocess.run([sudo_bin, "-v"])
+        return proc.returncode == 0
+    except OSError as exc:
+        print(f"[!] `sudo -v` failed: {exc}")
+        return False
+
+
+def _build_privileged_cmd(base_cmd: List[str], use_sudo: bool) -> List[str]:
+    """Prefix a validated scanner binary with `/usr/bin/sudo` when running as non-root."""
+    if os.geteuid() == 0 or not use_sudo:
+        return base_cmd
+    sudo_bin = _resolve_sudo_bin()
+    if not sudo_bin:
+        return base_cmd
+    safe_bin = _validate_privileged_bin(base_cmd[0])
+    print(f"    [sudo] Elevating {safe_bin} via {sudo_bin}")
+    return [sudo_bin, safe_bin, *base_cmd[1:]]
+
+
+def _run_with_heartbeat(
+    cmd: List[str],
+    label: str,
+    timeout_sec: int,
+    interval_sec: int = 10,
+) -> subprocess.CompletedProcess[str]:
+    """
+    Run a command capturing stdout/stderr while printing periodic elapsed-time
+    heartbeats so the user knows the step is still active and not hung.
+    """
+    start = time.monotonic()
+    stop_event = threading.Event()
+
+    def _heartbeat() -> None:
+        while not stop_event.wait(interval_sec):
+            elapsed = int(time.monotonic() - start)
+            print(f"    [{label}] still running... ({elapsed}s elapsed)", flush=True)
+
+    t = threading.Thread(target=_heartbeat, daemon=True)
+    t.start()
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+    finally:
+        stop_event.set()
+        t.join(timeout=1.0)
+
+
+def _run_streaming_nmap(
+    cmd: List[str],
+    label: str,
+    timeout_sec: int,
+) -> Tuple[int, str]:
+    """
+    Run an unprivileged Nmap command with `-oX <tempfile>` and `--stats-every`,
+    streaming live progress lines to the terminal while enforcing timeout and
+    clean Ctrl+C termination.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    output_tail: List[str] = []
+    start = time.monotonic()
+    last_line_time = start
+    stop_event = threading.Event()
+
+    def _watchdog() -> None:
+        while not stop_event.wait(5):
+            now = time.monotonic()
+            if now - start > timeout_sec:
+                print(f"    [{label}] reached {timeout_sec}s timeout; terminating...", flush=True)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return
+            if now - last_line_time >= 20:
+                print(f"    [{label}] scanning... ({int(now - start)}s elapsed)", flush=True)
+
+    watcher = threading.Thread(target=_watchdog, daemon=True)
+    watcher.start()
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip()
+            if not line:
+                continue
+            last_line_time = time.monotonic()
+            output_tail.append(line)
+            if len(output_tail) > 25:
+                output_tail.pop(0)
+            # Surface Nmap's live stats, host discoveries, and warnings cleanly
+            if any(
+                tok in line
+                for tok in (
+                    "Stats:",
+                    "Timing:",
+                    "About ",
+                    "Completed ",
+                    "Initiating ",
+                    "Nmap scan report for",
+                    "WARNING:",
+                    "QUITTING!",
+                )
+            ):
+                print(f"    [{label}] {line}", flush=True)
+        returncode = proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        raise
+    finally:
+        stop_event.set()
+        watcher.join(timeout=1.0)
+
+    if time.monotonic() - start > timeout_sec and returncode != 0:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_sec)
+
+    return returncode, "\n".join(output_tail)
+
+
+# ---------------------------------------------------------------------------
 # Network Helpers, VLAN Detection & Validation
 # ---------------------------------------------------------------------------
 
@@ -312,7 +497,7 @@ def _detect_interface_cidr(local_ip: str, default_iface: Optional[str] = None) -
     """Resolve the actual IPv4 CIDR (including true netmask) bound to `local_ip`."""
     try:
         if sys.platform == "darwin":
-            cmd = ["ifconfig", default_iface] if default_iface else ["ifconfig"]
+            cmd = ["ifconfig", default_iface] if (default_iface and IFACE_NAME_RE.match(default_iface)) else ["ifconfig"]
             out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
             pattern = re.compile(
                 rf"inet\s+{re.escape(local_ip)}\s+netmask\s+(0x[0-9a-fA-F]+|\d+\.\d+\.\d+\.\d+)"
@@ -320,10 +505,7 @@ def _detect_interface_cidr(local_ip: str, default_iface: Optional[str] = None) -
             m = pattern.search(out)
             if m:
                 raw_mask = m.group(1)
-                if raw_mask.startswith("0x"):
-                    mask_str = str(ipaddress.IPv4Address(int(raw_mask, 16)))
-                else:
-                    mask_str = raw_mask
+                mask_str = str(ipaddress.IPv4Address(int(raw_mask, 16))) if raw_mask.startswith("0x") else raw_mask
                 return str(ipaddress.IPv4Network(f"{local_ip}/{mask_str}", strict=False))
         else:
             out = subprocess.check_output(
@@ -340,13 +522,17 @@ def _detect_interface_cidr(local_ip: str, default_iface: Optional[str] = None) -
     return None
 
 
-def detect_local_subnet_and_gateway() -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Best-effort detection of the active local IPv4 subnet, default gateway, and interface."""
+def detect_local_subnet_and_gateway() -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """
+    Best-effort detection of active local IPv4 address, subnet (true netmask across
+    10.x / 172.16-31.x / 192.168.x), default gateway, and interface.
+    """
     local_ip = None
     gateway = None
     default_iface = None
 
     try:
+        # UDP connect() only queries the OS routing table; zero packets are transmitted.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("192.0.2.1", 80))
             local_ip = s.getsockname()[0]
@@ -360,7 +546,7 @@ def detect_local_subnet_and_gateway() -> Tuple[Optional[str], Optional[str], Opt
             if m_gw:
                 gateway = m_gw.group(1)
             m_if = re.search(r"interface:\s+(\S+)", out)
-            if m_if:
+            if m_if and IFACE_NAME_RE.match(m_if.group(1)):
                 default_iface = m_if.group(1)
         else:
             out = subprocess.check_output(["ip", "route", "show", "default"], text=True, stderr=subprocess.DEVNULL)
@@ -368,7 +554,7 @@ def detect_local_subnet_and_gateway() -> Tuple[Optional[str], Optional[str], Opt
             if m_gw:
                 gateway = m_gw.group(1)
             m_if = re.search(r"dev\s+(\S+)", out)
-            if m_if:
+            if m_if and IFACE_NAME_RE.match(m_if.group(1)):
                 default_iface = m_if.group(1)
     except (OSError, subprocess.SubprocessError):
         pass
@@ -381,11 +567,11 @@ def detect_local_subnet_and_gateway() -> Tuple[Optional[str], Optional[str], Opt
                 subnet = str(ipaddress.IPv4Network(f"{local_ip}/24", strict=False))
             except ValueError:
                 pass
-    return subnet, gateway, default_iface
+    return local_ip, subnet, gateway, default_iface
 
 
 def validate_private_target(target: str) -> ipaddress.IPv4Network:
-    """Ensure target is an IPv4 RFC 1918 private address or subnet (<= /16)."""
+    """Ensure target is an IPv4 RFC 1918 private address or subnet (<= /22)."""
     try:
         net = ipaddress.ip_network(target, strict=False)
     except ValueError as exc:
@@ -394,7 +580,7 @@ def validate_private_target(target: str) -> ipaddress.IPv4Network:
     if not isinstance(net, ipaddress.IPv4Network):
         raise ValueError(
             f"Target '{target}' is not an IPv4 address or subnet. "
-            "Use `--ipv6-target` for IPv6 addresses."
+            "IPv6 hosts are discovered automatically from your local NDP cache."
         )
 
     if not any(net.subnet_of(rfc_net) for rfc_net in RFC1918_NETWORKS):
@@ -404,30 +590,10 @@ def validate_private_target(target: str) -> ipaddress.IPv4Network:
             "This tool is intended strictly for your own local/home network."
         )
 
-    if net.prefixlen < 16:
+    if net.prefixlen < MAX_IPV4_PREFIX_LEN:
         raise ValueError(
-            f"Target '{target}' (/{net.prefixlen}) is broader than /16 ({net.num_addresses} hosts). "
-            "Specify a narrower subnet (e.g., /24) to avoid excessive scan times."
-        )
-
-    return net
-
-
-def validate_ipv6_target(target: str) -> ipaddress.IPv6Network:
-    """Validate an explicit IPv6 host or small prefix (<= /120) for safe scanning."""
-    cleaned = target.split("%", 1)[0].strip()
-    try:
-        net = ipaddress.ip_network(cleaned, strict=False)
-    except ValueError as exc:
-        raise ValueError(f"Invalid IPv6 target '{target}': {exc}") from exc
-
-    if not isinstance(net, ipaddress.IPv6Network):
-        raise ValueError(f"Target '{target}' is not an IPv6 address or prefix.")
-
-    if net.prefixlen < 120:
-        raise ValueError(
-            f"IPv6 target '{target}' (/{net.prefixlen}) is too broad to scan safely. "
-            "Use a /120–/128 target or rely on `--scan-ipv6` neighbor discovery."
+            f"Target '{target}' (/{net.prefixlen}) is broader than /{MAX_IPV4_PREFIX_LEN} "
+            f"({net.num_addresses} hosts). Specify a /{MAX_IPV4_PREFIX_LEN} or narrower subnet (e.g., /24)."
         )
 
     return net
@@ -435,8 +601,8 @@ def validate_ipv6_target(target: str) -> ipaddress.IPv6Network:
 
 def parse_vlan_specs(spec_str: str) -> List[VlanInterfaceInfo]:
     """
-    Parse `--vlans` argument: comma-separated `ID:CIDR[:Name]` entries.
-    Example: `10:192.168.10.0/24:Main,20:192.168.20.0/24:IoT`
+    Parse `--vlan` spec argument: comma-separated `ID:CIDR[:Name]` entries.
+    Example: `10:192.168.10.0/24:Main,20:172.16.20.0/24:IoT`
     """
     vlans: List[VlanInterfaceInfo] = []
     if not spec_str:
@@ -449,13 +615,13 @@ def parse_vlan_specs(spec_str: str) -> List[VlanInterfaceInfo]:
         parts = item.split(":", 2)
         if len(parts) < 2:
             raise ValueError(
-                f"Invalid --vlans entry '{item}'. Expected format: ID:CIDR or ID:CIDR:Name "
+                f"Invalid --vlan entry '{item}'. Expected format: ID:CIDR or ID:CIDR:Name "
                 "(e.g., 20:192.168.20.0/24:IoT)."
             )
         try:
             vid = int(parts[0].strip())
         except ValueError as exc:
-            raise ValueError(f"Invalid VLAN ID '{parts[0]}' in --vlans.") from exc
+            raise ValueError(f"Invalid VLAN ID '{parts[0]}' in --vlan.") from exc
         if not (1 <= vid <= 4094):
             raise ValueError(f"VLAN ID {vid} out of valid 802.1Q range (1–4094).")
 
@@ -521,7 +687,6 @@ def detect_local_vlan_interfaces() -> List[VlanInterfaceInfo]:
                         )
                     )
         else:
-            # Linux: `ip -d -o link show type vlan`
             out = subprocess.check_output(
                 ["ip", "-d", "-o", "link", "show", "type", "vlan"],
                 text=True,
@@ -592,13 +757,69 @@ def classify_device(host: HostRecord) -> str:
 
 
 # ---------------------------------------------------------------------------
-# IPv6 Neighbor Discovery
+# OS ARP Cache & IPv6 Neighbor Discovery (Unprivileged)
 # ---------------------------------------------------------------------------
+
+def read_os_arp_cache() -> Dict[str, str]:
+    """
+    Read the local OS IPv4 ARP cache without sudo (`arp -an` on macOS, `ip -4 neigh` on Linux).
+    Returns mapping: { ipv4: normalized_mac }.
+    """
+    arp_macs: Dict[str, str] = {}
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.check_output(["arp", "-an"], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-fA-F:]+)", line)
+                if m:
+                    mac = _normalize_mac(m.group(2))
+                    if mac and mac != "FF:FF:FF:FF:FF:FF":
+                        arp_macs[m.group(1)] = mac
+        else:
+            out = subprocess.check_output(
+                ["ip", "-4", "neigh", "show"], text=True, stderr=subprocess.DEVNULL
+            )
+            for line in out.splitlines():
+                if "FAILED" in line or "INCOMPLETE" in line:
+                    continue
+                m = re.match(r"^(\d+\.\d+\.\d+\.\d+)\s+.*lladdr\s+([0-9a-fA-F:]+)", line)
+                if m:
+                    mac = _normalize_mac(m.group(2))
+                    if mac and mac != "FF:FF:FF:FF:FF:FF":
+                        arp_macs[m.group(1)] = mac
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return arp_macs
+
+
+def _sanitize_scoped_ipv6(raw_addr: str, expected_iface: Optional[str] = None) -> Optional[Tuple[str, str]]:
+    """
+    Validate an IPv6 address and optional `%interface` scope suffix.
+    Returns `(sanitized_addr, scope_type)` or None if invalid/non-unicast.
+    """
+    if "%" in raw_addr:
+        base_addr, iface = raw_addr.split("%", 1)
+        if not IFACE_NAME_RE.match(iface):
+            return None
+        if expected_iface and iface != expected_iface:
+            return None
+    else:
+        base_addr, iface = raw_addr, ""
+
+    scope = _classify_ipv6_scope(base_addr)
+    if not scope:
+        return None
+
+    normalized_ip = str(ipaddress.IPv6Address(base_addr))
+    if scope == "link-local" and iface:
+        return f"{normalized_ip}%{iface}", scope
+    return normalized_ip, scope
+
 
 def discover_ipv6_neighbors(interface: Optional[str] = None) -> Dict[str, Tuple[str, str]]:
     """
     Read the local OS IPv6 Neighbor Discovery (NDP) table.
-    Returns mapping: { ipv6_addr_with_optional_scope: (mac, scope_type) }.
+    Returns mapping: { sanitized_ipv6_addr: (mac, scope_type) }.
     `scope_type` is one of: "link-local", "ula", "global".
     """
     neighbors: Dict[str, Tuple[str, str]] = {}
@@ -613,16 +834,14 @@ def discover_ipv6_neighbors(interface: Optional[str] = None) -> Dict[str, Tuple[
                 raw_addr, raw_mac = parts[0], parts[1]
                 if raw_mac in ("(incomplete)", "Linklayer"):
                     continue
-                mac = _normalize_mac(raw_mac)
-                base_addr = raw_addr.split("%", 1)[0]
-                if interface and "%" in raw_addr and raw_addr.split("%", 1)[1] != interface:
+                sanitized = _sanitize_scoped_ipv6(raw_addr, expected_iface=interface)
+                if not sanitized:
                     continue
-                scope = _classify_ipv6_scope(base_addr)
-                if scope:
-                    neighbors[raw_addr] = (mac, scope)
+                clean_addr, scope = sanitized
+                neighbors[clean_addr] = (_normalize_mac(raw_mac), scope)
         else:
             cmd = ["ip", "-6", "neigh", "show"]
-            if interface:
+            if interface and IFACE_NAME_RE.match(interface):
                 cmd.extend(["dev", interface])
             out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
             for line in out.splitlines():
@@ -632,11 +851,12 @@ def discover_ipv6_neighbors(interface: Optional[str] = None) -> Dict[str, Tuple[
                 if not m:
                     continue
                 base_addr, dev, raw_mac = m.group(1), m.group(2), m.group(3) or ""
-                scope = _classify_ipv6_scope(base_addr)
-                if not scope:
+                candidate = f"{base_addr}%{dev}" if dev else base_addr
+                sanitized = _sanitize_scoped_ipv6(candidate, expected_iface=interface)
+                if not sanitized:
                     continue
-                scoped_addr = f"{base_addr}%{dev}" if scope == "link-local" else base_addr
-                neighbors[scoped_addr] = (_normalize_mac(raw_mac), scope)
+                clean_addr, scope = sanitized
+                neighbors[clean_addr] = (_normalize_mac(raw_mac), scope)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -674,22 +894,13 @@ def _classify_ipv6_scope(addr_str: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# Scanner Integrations (Privilege-Separated)
+# Scanner Integrations (Offline & Privilege-Separated)
 # ---------------------------------------------------------------------------
-
-def _build_privileged_cmd(base_cmd: List[str], use_sudo: bool) -> List[str]:
-    """Prefix only the specific scanner binary with `sudo` when running as non-root."""
-    if os.geteuid() == 0 or not use_sudo:
-        return base_cmd
-    if not shutil.which("sudo"):
-        return base_cmd
-    return ["sudo", *base_cmd]
-
 
 def run_arp_scan(interface: Optional[str] = None, use_sudo: bool = True) -> Dict[str, Tuple[str, str]]:
     """
-    Additive Layer-2 discovery using `arp-scan`.
-    Elevates only `arp-scan` via `sudo` so the Python process remains unprivileged.
+    Additive Layer-2 discovery using `arp-scan` (--deep only).
+    Elevates only `arp-scan` via `/usr/bin/sudo`.
     Returns mapping: { ip: (mac, vendor) }.
     """
     arp_bin = shutil.which("arp-scan")
@@ -697,17 +908,22 @@ def run_arp_scan(interface: Optional[str] = None, use_sudo: bool = True) -> Dict
         print("[!] arp-scan not found in PATH; skipping Layer-2 ARP discovery.")
         return {}
 
-    if interface and not re.fullmatch(r"[a-zA-Z0-9._-]+", interface):
+    if interface and not IFACE_NAME_RE.match(interface):
         raise ValueError(f"Invalid network interface name: {interface!r}")
 
     base_cmd = [arp_bin, "--localnet", "--retry=2"]
     if interface:
         base_cmd.extend(["--interface", interface])
 
-    cmd = _build_privileged_cmd(base_cmd, use_sudo=use_sudo)
-    print(f"[*] Running additive Layer-2 discovery: {' '.join(cmd)}")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        cmd = _build_privileged_cmd(base_cmd, use_sudo=use_sudo)
+    except RuntimeError as exc:
+        print(f"[!] {exc}")
+        return {}
+
+    print(f"    Running: {' '.join(cmd)}", flush=True)
+    try:
+        proc = _run_with_heartbeat(cmd, label="arp-scan", timeout_sec=ARP_SCAN_TIMEOUT_SEC, interval_sec=10)
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"[!] arp-scan failed: {exc}")
         return {}
@@ -725,32 +941,20 @@ def run_arp_scan(interface: Optional[str] = None, use_sudo: bool = True) -> Dict
             ip, mac, vendor = m.group(1), m.group(2).upper(), m.group(3).strip()
             results[ip] = (mac, vendor)
 
-    print(f"[+] arp-scan discovered {len(results)} Layer-2 hosts.")
+    print(f"[+] arp-scan discovered {len(results)} Layer-2 host(s).")
     return results
-
-
-def check_nmap_script_available(nmap_bin: str, script_name: str) -> bool:
-    """Check if a specific Nmap NSE script (e.g., vulners) is installed."""
-    try:
-        proc = subprocess.run(
-            [nmap_bin, "--script-help", script_name],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        return proc.returncode == 0 and script_name in proc.stdout
-    except (OSError, subprocess.SubprocessError):
-        return False
 
 
 def run_nmap_scan(
     target_net: ipaddress.IPv4Network,
     fast: bool = False,
-    enable_os: bool = False,
     extra_ips: Optional[List[str]] = None,
-    timeout_sec: int = 900,
+    timeout_sec: int = NMAP_IPV4_TIMEOUT_SEC,
 ) -> str:
-    """Run Nmap IPv4 scan with service/version detection and safe vulnerability scripts."""
+    """
+    Run unprivileged Nmap IPv4 scan with service/version detection and local `vuln`
+    NSE scripts (zero external third-party calls), streaming live progress every 15s.
+    """
     nmap_bin = shutil.which("nmap")
     if not nmap_bin:
         raise RuntimeError(
@@ -759,15 +963,8 @@ def run_nmap_scan(
             "or run with `--demo` to preview the interactive dashboard."
         )
 
-    has_vulners = check_nmap_script_available(nmap_bin, "vulners")
-    nse_scripts = ["vulners" if has_vulners else "vuln", "ssl-cert", "http-title", "upnp-info"]
-
-    base_cmd = [nmap_bin, "-sV", "--version-intensity", "5", "-T4", "-oX", "-"]
-    base_cmd.extend(["--top-ports", "100" if fast else "1000"])
-    if enable_os:
-        base_cmd.append("-O")
-    base_cmd.extend(["--script", ",".join(nse_scripts), str(target_net)])
-
+    nse_scripts = ["vuln", "ssl-cert", "http-title", "upnp-info"]
+    targets: List[str] = [str(target_net)]
     if extra_ips:
         for raw_ip in sorted(set(extra_ips)):
             try:
@@ -777,35 +974,132 @@ def run_nmap_scan(
             if ip_obj in target_net:
                 continue
             if any(ip_obj in rfc_net for rfc_net in RFC1918_NETWORKS):
-                base_cmd.append(str(ip_obj))
+                targets.append(str(ip_obj))
 
-    cmd = _build_privileged_cmd(base_cmd, use_sudo=enable_os)
-    print(f"[*] Running Nmap IPv4 scan: {' '.join(cmd)}")
-    print("    (This may take 1-5 minutes depending on device count and port range...)")
+    with tempfile.NamedTemporaryFile(prefix="homenet_v4_", suffix=".xml", delete=False) as tf:
+        xml_tmp = Path(tf.name)
+
+    cmd = [
+        nmap_bin,
+        "-sV",
+        "--version-intensity", "5",
+        "-T4",
+        "--top-ports", "100" if fast else "1000",
+        "--script", ",".join(nse_scripts),
+        "--stats-every", NMAP_STATS_INTERVAL,
+        "-oX", str(xml_tmp),
+        "--",
+        *targets,
+    ]
+    print(f"    Running (unprivileged): {' '.join(cmd)}", flush=True)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+        rc, tail = _run_streaming_nmap(cmd, label="nmap-v4", timeout_sec=timeout_sec)
+        if rc != 0:
+            raise RuntimeError(f"Nmap IPv4 failed (code {rc}): {tail.splitlines()[-1] if tail else 'unknown error'}")
+        return xml_tmp.read_text(encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"Nmap timed out after {timeout_sec}s. Try `--fast` or scan a smaller subnet."
+            f"Nmap IPv4 timed out after {timeout_sec}s. Try `--fast` or scan a narrower subnet."
         ) from exc
+    finally:
+        xml_tmp.unlink(missing_ok=True)
+
+
+def run_nmap_os_detect(
+    live_ipv4_hosts: List[str],
+    timeout_sec: int = NMAP_OS_DETECT_TIMEOUT_SEC,
+) -> Dict[str, Tuple[str, str, str]]:
+    """
+    Minimal privileged Nmap pass (`sudo nmap -O`) on already-discovered live IPv4 hosts.
+    No `-sV` and ZERO NSE scripts run as root.
+    Returns mapping: { ip: (os_guess, mac, vendor) }.
+    """
+    nmap_bin = shutil.which("nmap")
+    if not nmap_bin or not live_ipv4_hosts:
+        return {}
+
+    valid_ips: List[str] = []
+    for raw_ip in sorted(set(live_ipv4_hosts)):
+        try:
+            ip_obj = ipaddress.IPv4Address(raw_ip)
+        except ValueError:
+            continue
+        if any(ip_obj in rfc_net for rfc_net in RFC1918_NETWORKS):
+            valid_ips.append(str(ip_obj))
+
+    if not valid_ips:
+        return {}
+
+    base_cmd = [
+        nmap_bin,
+        "-O",
+        "--osscan-guess",
+        "--top-ports", "20",
+        "--max-retries", "1",
+        "-T4",
+        "-oX", "-",
+        "--",
+        *valid_ips,
+    ]
+    try:
+        cmd = _build_privileged_cmd(base_cmd, use_sudo=True)
+    except RuntimeError as exc:
+        print(f"[!] {exc}")
+        return {}
+
+    print(f"    Running minimal OS detection against {len(valid_ips)} live host(s) (no NSE scripts as root)...", flush=True)
+    try:
+        proc = _run_with_heartbeat(cmd, label="nmap-os", timeout_sec=timeout_sec, interval_sec=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[!] OS detection skipped/timed out: {exc}")
+        return {}
 
     if proc.returncode != 0:
-        raise RuntimeError(f"Nmap failed (code {proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout
+        err = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "unknown error"
+        print(f"[!] OS detection exited with code {proc.returncode}: {err}")
+        return {}
+
+    os_results: Dict[str, Tuple[str, str, str]] = {}
+    try:
+        root = ET.fromstring(proc.stdout)
+    except ET.ParseError:
+        return {}
+
+    for host_el in root.findall("host"):
+        ip = ""
+        mac = ""
+        vendor = ""
+        for addr_el in host_el.findall("address"):
+            atype = addr_el.get("addrtype")
+            if atype == "ipv4":
+                ip = addr_el.get("addr", "")
+            elif atype == "mac":
+                mac = addr_el.get("addr", "").upper()
+                vendor = addr_el.get("vendor", "")
+        if not ip:
+            continue
+        osmatch = host_el.find("os/osmatch")
+        os_guess = osmatch.get("name", "") if osmatch is not None else ""
+        os_results[ip] = (os_guess, mac, vendor)
+
+    detected_count = sum(1 for os_g, _, _ in os_results.values() if os_g)
+    print(f"[+] OS detection fingerprinted {detected_count}/{len(valid_ips)} live host(s).")
+    return os_results
 
 
 def run_nmap_ipv6_scan(
     ipv6_targets: List[str],
     fast: bool = False,
-    timeout_sec: int = 600,
+    timeout_sec: int = NMAP_IPV6_TIMEOUT_SEC,
 ) -> str:
-    """Run Nmap `-6` service/version & safe vulnerability scan against local IPv6 hosts."""
+    """Run unprivileged Nmap `-6` service/version & local `vuln` scan with live progress."""
     nmap_bin = shutil.which("nmap")
     if not nmap_bin or not ipv6_targets:
         return ""
 
-    has_vulners = check_nmap_script_available(nmap_bin, "vulners")
-    nse_scripts = ["vulners" if has_vulners else "vuln", "ssl-cert", "http-title"]
+    nse_scripts = ["vuln", "ssl-cert", "http-title"]
+    with tempfile.NamedTemporaryFile(prefix="homenet_v6_", suffix=".xml", delete=False) as tf:
+        xml_tmp = Path(tf.name)
 
     cmd = [
         nmap_bin,
@@ -815,33 +1109,24 @@ def run_nmap_ipv6_scan(
         "-T4",
         "--top-ports", "100" if fast else "200",
         "--script", ",".join(nse_scripts),
-        "-oX", "-",
+        "--stats-every", NMAP_STATS_INTERVAL,
+        "-oX", str(xml_tmp),
+        "--",
         *ipv6_targets,
     ]
-    print(f"[*] Running Nmap IPv6 scan against {len(ipv6_targets)} local IPv6 target(s)...")
+    print(f"    Running (unprivileged): Nmap -6 against {len(ipv6_targets)} local IPv6 target(s)...", flush=True)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+        rc, tail = _run_streaming_nmap(cmd, label="nmap-v6", timeout_sec=timeout_sec)
+        if rc != 0:
+            err = tail.splitlines()[-1] if tail else "unknown error"
+            print(f"[!] Nmap IPv6 scan exited with code {rc}: {err}")
+            return ""
+        return xml_tmp.read_text(encoding="utf-8", errors="replace")
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"[!] Nmap IPv6 scan skipped/timed out: {exc}")
         return ""
-
-    if proc.returncode != 0:
-        err = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "unknown error"
-        print(f"[!] Nmap IPv6 scan exited with code {proc.returncode}: {err}")
-        return ""
-    return proc.stdout
-
-
-def parse_cvss_to_severity(cvss: Optional[float]) -> str:
-    if cvss is None:
-        return "INFO"
-    if cvss >= 9.0:
-        return "CRITICAL"
-    if cvss >= 7.0:
-        return "HIGH"
-    if cvss >= 4.0:
-        return "MEDIUM"
-    return "LOW"
+    finally:
+        xml_tmp.unlink(missing_ok=True)
 
 
 def parse_nmap_xml(
@@ -880,11 +1165,9 @@ def parse_nmap_xml(
                 except ValueError:
                     pass
             elif atype == "ipv6":
-                try:
-                    ipaddress.IPv6Address(raw_addr.split("%", 1)[0])
-                    ipv6_list.append(raw_addr)
-                except ValueError:
-                    pass
+                sanitized = _sanitize_scoped_ipv6(raw_addr)
+                if sanitized:
+                    ipv6_list.append(sanitized[0])
             elif atype == "mac":
                 mac = raw_addr.upper()
                 vendor = addr_el.get("vendor", "")
@@ -960,43 +1243,11 @@ def _extract_nse_findings(
     port: Optional[int],
     ip_version: str = "ipv4",
 ) -> None:
-    """Convert Nmap NSE vulnerability/cert script output into structured Finding objects."""
+    """Convert local Nmap NSE vulnerability/cert script output into structured Finding objects."""
     if not output:
         return
 
-    # 1. `vulners` NSE output format (tab- or space-separated): CVE-YYYY-NNNN  <cvss>  https://...
-    if script_id == "vulners":
-        seen_cves: Set[str] = set()
-        for line in output.splitlines():
-            m = re.search(r"\b(CVE-\d{4}-\d{4,7})\b\s+(\d+(?:\.\d+)?)\b", line)
-            if not m:
-                continue
-            cve_id, score_str = m.group(1), m.group(2)
-            if cve_id in seen_cves:
-                continue
-            try:
-                cvss = float(score_str)
-            except ValueError:
-                continue
-            if not (0.0 <= cvss <= 10.0) or cvss < 4.0:
-                continue
-            seen_cves.add(cve_id)
-            host.findings.append(
-                Finding(
-                    source="nmap-vulners",
-                    severity=parse_cvss_to_severity(cvss),
-                    title=f"{cve_id} (CVSS {cvss:.1f})",
-                    description=f"Service on port {port} ({ip_version.upper()}) matched known vulnerability {cve_id} via Nmap vulners.",
-                    remediation="Update the affected firmware or software package to a patched release.",
-                    port=port,
-                    cve_id=cve_id,
-                    cvss=cvss,
-                    ip_version=ip_version,
-                )
-            )
-        return
-
-    # 2. `ssl-cert` expiration check
+    # 1. `ssl-cert` expiration check
     if script_id == "ssl-cert":
         m = re.search(r"Not valid after:\s+(\d{4}-\d{2}-\d{2})", output)
         if m:
@@ -1018,7 +1269,7 @@ def _extract_nse_findings(
                 pass
         return
 
-    # 3. General `vuln` category scripts (look for VULNERABLE state)
+    # 2. Local `vuln` category scripts (look for VULNERABLE state)
     if "VULNERABLE" in output.upper() and "NOT VULNERABLE" not in output.upper():
         cve_match = re.search(r"\b(CVE-\d{4}-\d{4,7})\b", output)
         cve_id = cve_match.group(1) if cve_match else None
@@ -1049,20 +1300,17 @@ def merge_ipv6_into_hosts(
     mac_to_host: Dict[str, HostRecord] = {h.mac: h for h in hosts if h.mac}
     ip_to_host: Dict[str, HostRecord] = {h.ip: h for h in hosts}
 
-    # First, attach NDP-discovered IPv6 addresses to matching MACs
     for addr, (mac, _scope) in ndp_map.items():
         if mac and mac in mac_to_host:
             target = mac_to_host[mac]
             if addr not in target.ipv6_addresses:
                 target.ipv6_addresses.append(addr)
 
-    # Next, merge Nmap -6 scanned hosts (services + findings)
     for v6_host in ipv6_hosts:
         matched: Optional[HostRecord] = None
         if v6_host.mac and v6_host.mac in mac_to_host:
             matched = mac_to_host[v6_host.mac]
         else:
-            # Try NDP MAC lookup for this IPv6 address
             for addr in v6_host.ipv6_addresses or [v6_host.ip]:
                 ndp_entry = ndp_map.get(addr)
                 if ndp_entry and ndp_entry[0] in mac_to_host:
@@ -1124,7 +1372,6 @@ def apply_ipv6_hygiene_checks(hosts: List[HostRecord]) -> None:
         v4_ports = {s.port for s in host.services if s.ip_version == "ipv4"}
         v6_ports = {s.port for s in host.services if s.ip_version == "ipv6"}
 
-        # 1. Global Unicast Address (GUA) with open sensitive ports
         if global_v6 and v6_ports:
             risky_v6 = sorted(v6_ports & SENSITIVE_LATERAL_PORTS)
             if risky_v6:
@@ -1147,7 +1394,6 @@ def apply_ipv6_hygiene_checks(hosts: List[HostRecord]) -> None:
                     )
                 )
 
-        # 2. IPv4 / IPv6 firewall asymmetry (port open on IPv6 but filtered/closed on IPv4)
         if v4_ports and v6_ports:
             v6_only_ports = sorted(v6_ports - v4_ports)
             if v6_only_ports:
@@ -1171,7 +1417,6 @@ def apply_ipv6_hygiene_checks(hosts: List[HostRecord]) -> None:
 def apply_vlan_segmentation_checks(
     hosts: List[HostRecord],
     vlan_infos: List[VlanInterfaceInfo],
-    expected_vlan_ids: Optional[List[int]] = None,
     primary_vlan_id: Optional[int] = None,
 ) -> List[Dict[str, str]]:
     """
@@ -1183,18 +1428,6 @@ def apply_vlan_segmentation_checks(
     iot_hosts = [h for h in hosts if h.device_type == "iot"]
     trusted_hosts = [h for h in hosts if h.device_type in ("computer", "nas", "phone")]
 
-    # 1. Check expected VLAN IDs if provided
-    if expected_vlan_ids:
-        missing = [vid for vid in expected_vlan_ids if vid not in present_vlan_ids]
-        if missing:
-            notes.append({
-                "severity": "MEDIUM",
-                "title": "Expected VLAN(s) Not Detected",
-                "detail": f"Expected VLAN ID(s) {', '.join(str(v) for v in missing)} were not found in OS interfaces or --vlans config.",
-                "remediation": "Verify 802.1Q trunking/tagging on your switch/router or pass `--vlans ID:CIDR:Name` to include them in scans.",
-            })
-
-    # 2. Flat network check: IoT devices sharing the same subnet/VLAN as computers/NAS
     if iot_hosts and trusted_hosts:
         iot_vlans = {h.vlan_id for h in iot_hosts}
         trusted_vlans = {h.vlan_id for h in trusted_hosts}
@@ -1218,7 +1451,6 @@ def apply_vlan_segmentation_checks(
                 ),
             })
 
-    # 3. Cross-VLAN reachability check when multiple VLANs were scanned
     if len(present_vlan_ids) > 1:
         for host in hosts:
             if host.vlan_id is not None and primary_vlan_id is not None and host.vlan_id != primary_vlan_id:
@@ -1253,7 +1485,7 @@ def apply_vlan_segmentation_checks(
                 "title": "No 802.1Q VLAN Interfaces Detected Locally",
                 "detail": (
                     "This host does not expose local 802.1Q tagged interfaces (typical for untagged access ports or Wi-Fi). "
-                    "Pass `--vlans ID:CIDR:Name` to audit additional router-managed VLAN subnets."
+                    "Pass `--vlan ID:CIDR:Name` to audit additional router-managed VLAN subnets."
                 ),
                 "remediation": "If your router supports VLANs, consider separating IoT/smart-home devices from laptops and NAS.",
             })
@@ -1262,104 +1494,8 @@ def apply_vlan_segmentation_checks(
 
 
 # ---------------------------------------------------------------------------
-# Passive NVD Enrichment & Nuclei Web Checks
+# Offline Per-Host Rate-Limited Nuclei Web Checks (--deep only)
 # ---------------------------------------------------------------------------
-
-def enrich_with_nvd_api(hosts: List[HostRecord], max_cpes: int = 12) -> None:
-    """Passive enrichment: query NIST NVD 2.0 API for CPEs discovered by Nmap `-sV`."""
-    seen_cpes: Dict[str, List[Tuple[str, Optional[float], str]]] = {}
-    queried = 0
-
-    for host in hosts:
-        existing_cves = {f.cve_id for f in host.findings if f.cve_id}
-        for svc in host.services:
-            for cpe in svc.cpes:
-                cpe23 = _nmap_cpe_to_23(cpe)
-                if not cpe23:
-                    continue
-
-                if cpe23 not in seen_cpes:
-                    if queried >= max_cpes:
-                        continue
-                    queried += 1
-                    seen_cpes[cpe23] = _query_nvd_cpe(cpe23)
-                    time.sleep(1.5)
-
-                for cve_id, cvss, desc in seen_cpes[cpe23]:
-                    if cve_id in existing_cves:
-                        continue
-                    existing_cves.add(cve_id)
-                    score_label = f" (CVSS {cvss:.1f})" if cvss is not None else ""
-                    host.findings.append(
-                        Finding(
-                            source="nvd-api",
-                            severity=parse_cvss_to_severity(cvss),
-                            title=f"{cve_id}{score_label}",
-                            description=desc[:260],
-                            remediation="Update the service or device firmware to a version that patches this CVE.",
-                            port=svc.port,
-                            cve_id=cve_id,
-                            cvss=cvss,
-                            ip_version=svc.ip_version,
-                        )
-                    )
-
-
-def _escape_cpe23_component(val: str) -> str:
-    """Escape unquoted punctuation in a CPE 2.2 component for CPE 2.3 formatted strings."""
-    if not val or val in ("*", "-"):
-        return "*"
-    decoded = urllib.parse.unquote(val)
-    return re.sub(r"([^a-zA-Z0-9._-])", r"\\\1", decoded)
-
-
-def _nmap_cpe_to_23(cpe: str) -> Optional[str]:
-    """Convert Nmap CPE 2.2 (cpe:/a:vendor:product:ver[:upd[:ed[:lang]]]) to CPE 2.3."""
-    if cpe.startswith("cpe:2.3:"):
-        return cpe
-    if not cpe.startswith("cpe:/"):
-        return None
-    parts = cpe[5:].split(":")
-    if len(parts) < 4 or not parts[3] or parts[3] in ("*", "-"):
-        return None
-
-    part = parts[0] if parts[0] in ("a", "h", "o") else "a"
-    padded = (parts[1:7] + ["*"] * 6)[:6]
-    escaped = [_escape_cpe23_component(p) for p in padded]
-    return f"cpe:2.3:{part}:{':'.join(escaped)}:*:*:*:*"
-
-
-def _query_nvd_cpe(cpe23: str) -> List[Tuple[str, Optional[float], str]]:
-    """Query NVD 2.0 API for up to 5 recent/notable CVEs matching a CPE 2.3 string."""
-    url = "https://services.nvd.nist.gov/rest/json/cves/2.0?" + urllib.parse.urlencode(
-        {"cpeName": cpe23, "resultsPerPage": 5}
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": "HomeNetInventoryVisualizer/3.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        print(f"[!] NVD lookup skipped for {cpe23}: {exc}")
-        return []
-
-    matches: List[Tuple[str, Optional[float], str]] = []
-    for item in data.get("vulnerabilities", []):
-        cve = item.get("cve", {})
-        cve_id = cve.get("id", "")
-        descs = cve.get("descriptions", [])
-        desc = next((d.get("value", "") for d in descs if d.get("lang") == "en"), "")
-        metrics = cve.get("metrics", {})
-        cvss: Optional[float] = None
-        for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
-            if key in metrics and metrics[key]:
-                raw_score = metrics[key][0].get("cvssData", {}).get("baseScore")
-                if raw_score is not None:
-                    cvss = float(raw_score)
-                    break
-        if cve_id and (cvss is None or cvss >= 4.0):
-            matches.append((cve_id, cvss, desc))
-    return matches
-
 
 def _extract_host_port_from_url(raw_url: str) -> Tuple[Optional[str], Optional[int]]:
     """Parse an exact hostname/IP and port from a Nuclei matched URL or host:port string."""
@@ -1377,90 +1513,150 @@ def _extract_host_port_from_url(raw_url: str) -> Tuple[Optional[str], Optional[i
 
 
 def run_nuclei_scan(hosts: List[HostRecord]) -> None:
-    """Additive web/IoT check using `nuclei` on discovered HTTP/HTTPS ports."""
+    """
+    Offline, per-host rate-limited web/IoT checks using `nuclei` (--deep only).
+    Disables all external calls (`-ni` no Interactsh/OAST, `-duc` no update checks)
+    and runs one device at a time at <= NUCLEI_RATE_LIMIT_PER_HOST req/s with live progress.
+    """
     nuclei_bin = shutil.which("nuclei")
     if not nuclei_bin:
         print("[!] nuclei not found in PATH; skipping web/IoT template checks.")
         return
 
-    targets: List[Tuple[str, HostRecord, int]] = []
+    # Group web URLs by host so rate limit is strictly per device
+    host_targets: List[Tuple[HostRecord, List[Tuple[str, int]]]] = []
     for host in hosts:
-        # Format IPv6 literals with brackets for URLs
         host_literal = f"[{host.ip.split('%', 1)[0]}]" if ":" in host.ip else host.ip
+        urls: List[Tuple[str, int]] = []
+        seen_urls: Set[str] = set()
         for svc in host.services:
             if svc.name in ("http", "https", "http-proxy", "ssl/http") or svc.port in (80, 443, 8080, 8443, 5000, 5001):
                 scheme = "https" if ("https" in svc.name or "ssl" in svc.name or svc.port in (443, 8443, 5001)) else "http"
-                targets.append((f"{scheme}://{host_literal}:{svc.port}", host, svc.port))
+                url = f"{scheme}://{host_literal}:{svc.port}"
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    urls.append((url, svc.port))
+        if urls:
+            host_targets.append((host, urls))
 
-    if not targets:
+    if not host_targets:
         print("[*] No HTTP/HTTPS services found for Nuclei checks.")
         return
 
-    ip_port_map: Dict[Tuple[str, int], HostRecord] = {(h.ip.split("%", 1)[0], p): h for _, h, p in targets}
-    ip_map: Dict[str, HostRecord] = {h.ip.split("%", 1)[0]: h for _, h, _ in targets}
+    print(
+        f"    Checking {len(host_targets)} web-enabled device(s) offline "
+        f"(<= {NUCLEI_RATE_LIMIT_PER_HOST} req/s per device, max {NUCLEI_HOST_TIMEOUT_SEC}s/device, -ni -duc)...",
+        flush=True,
+    )
 
-    print(f"[*] Running additive Nuclei checks against {len(targets)} web endpoints...")
-    cmd = [
-        nuclei_bin,
-        "-jsonl",
-        "-silent",
-        "-severity", "medium,high,critical",
-        "-tags", "cve,misconfig,exposure,panel",
-        "-exclude-tags", "dos,fuzz,intrusive,bruteforce",
-    ]
-    try:
-        proc = subprocess.run(
+    total_added = 0
+    for idx, (host, urls) in enumerate(host_targets, start=1):
+        ports_label = ", ".join(str(p) for _, p in urls)
+        print(
+            f"    [nuclei {idx}/{len(host_targets)}] {host.hostname or host.ip} ({host.ip}) "
+            f"port(s) {ports_label}...",
+            flush=True,
+        )
+        cmd = [
+            nuclei_bin,
+            "-jsonl",
+            "-silent",
+            "-ni",   # Disable Interactsh / OAST external callbacks
+            "-duc",  # Disable automatic template/version update checks
+            "-rl", str(NUCLEI_RATE_LIMIT_PER_HOST),
+            "-c", str(NUCLEI_CONCURRENCY),
+            "-severity", "medium,high,critical",
+            "-tags", "cve,misconfig,exposure,panel",
+            "-exclude-tags", "dos,fuzz,intrusive,bruteforce",
+        ]
+
+        start = time.monotonic()
+        stop_event = threading.Event()
+        proc = subprocess.Popen(
             cmd,
-            input="\n".join(u for u, _, _ in targets) + "\n",
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=180,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"[!] Nuclei scan skipped: {exc}")
-        return
 
-    added = 0
-    for line in proc.stdout.splitlines():
-        if not line.strip():
-            continue
+        def _hb() -> None:
+            while not stop_event.wait(15):
+                elapsed = int(time.monotonic() - start)
+                print(
+                    f"      [nuclei {idx}/{len(host_targets)}] still checking {host.ip}... ({elapsed}s/{NUCLEI_HOST_TIMEOUT_SEC}s)",
+                    flush=True,
+                )
+
+        hb_thread = threading.Thread(target=_hb, daemon=True)
+        hb_thread.start()
+        stdout_data = ""
+        stderr_data = ""
+        timed_out = False
         try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        matched_at = item.get("matched-at", "") or item.get("host", "")
-        matched_ip, matched_port = _extract_host_port_from_url(matched_at)
-        if not matched_ip:
-            continue
-
-        host = ip_port_map.get((matched_ip, matched_port)) if matched_port is not None else None
-        if host is None:
-            host = ip_map.get(matched_ip)
-        if host is None:
-            continue
-
-        info = item.get("info", {})
-        sev = info.get("severity", "medium").upper()
-        if sev not in SEVERITY_ORDER:
-            sev = "MEDIUM"
-        name = info.get("name", item.get("template-id", "Nuclei Finding"))
-        desc = info.get("description", f"Detected at {matched_at}")
-        remediation = info.get("remediation", "Review the exposed web interface and update firmware or harden configuration.")
-
-        host.findings.append(
-            Finding(
-                source="nuclei",
-                severity=sev,
-                title=name,
-                description=desc[:280],
-                remediation=remediation[:240],
-                port=matched_port,
-                ip_version="ipv6" if ":" in matched_ip else "ipv4",
+            stdout_data, stderr_data = proc.communicate(
+                input="\n".join(u for u, _ in urls) + "\n",
+                timeout=NUCLEI_HOST_TIMEOUT_SEC,
             )
-        )
-        added += 1
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.terminate()
+            try:
+                stdout_data, stderr_data = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout_data, stderr_data = proc.communicate()
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise
+        finally:
+            stop_event.set()
+            hb_thread.join(timeout=1.0)
 
-    print(f"[+] Nuclei added {added} web/IoT findings.")
+        if stderr_data and "no templates" in stderr_data.lower():
+            print("    [!] Nuclei has no local templates cached. Run `nuclei -ut` once to download them for offline use.")
+            return
+
+        host_added = 0
+        for line in stdout_data.splitlines():
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            matched_at = item.get("matched-at", "") or item.get("host", "")
+            matched_ip, matched_port = _extract_host_port_from_url(matched_at)
+            info = item.get("info", {})
+            sev = info.get("severity", "medium").upper()
+            if sev not in SEVERITY_ORDER:
+                sev = "MEDIUM"
+            name = info.get("name", item.get("template-id", "Nuclei Finding"))
+            desc = info.get("description", f"Detected at {matched_at}")
+            remediation = info.get("remediation", "Review the exposed web interface and update firmware or harden configuration.")
+
+            host.findings.append(
+                Finding(
+                    source="nuclei",
+                    severity=sev,
+                    title=name,
+                    description=desc[:280],
+                    remediation=remediation[:240],
+                    port=matched_port or urls[0][1],
+                    ip_version="ipv6" if (matched_ip and ":" in matched_ip) else "ipv4",
+                )
+            )
+            host_added += 1
+            total_added += 1
+
+        status_note = f" (capped at {NUCLEI_HOST_TIMEOUT_SEC}s)" if timed_out else f" ({int(time.monotonic() - start)}s)"
+        print(f"      -> {host_added} finding(s){status_note}", flush=True)
+
+    print(f"[+] Nuclei added {total_added} total web/IoT finding(s).")
 
 
 # ---------------------------------------------------------------------------
@@ -1472,7 +1668,7 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
     subnet = "192.168.10.0/24"
     vlans = [
         VlanInterfaceInfo(10, "vlan10", "en0", "192.168.10.0/24", "Main LAN", "os-detected"),
-        VlanInterfaceInfo(20, "vlan20", "en0", "192.168.20.0/24", "IoT VLAN", "user-configured"),
+        VlanInterfaceInfo(20, "vlan20", "en0", "172.16.20.0/24", "IoT VLAN", "user-configured"),
     ]
     hosts = [
         HostRecord(
@@ -1531,7 +1727,7 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
             ],
         ),
         HostRecord(
-            ip="192.168.20.24",
+            ip="172.16.20.24",
             hostname="garage-cam-01",
             mac="C0:56:E3:99:88:77",
             vendor="Hangzhou Hikvision Digital",
@@ -1549,9 +1745,9 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
                 Finding("hygiene", "CRITICAL", "Telnet Service Exposed",
                         "Port 23/tcp (BusyBox telnetd) is open on IPv4.",
                         "Disable Telnet immediately, update camera firmware, and restrict IoT VLAN firewall rules.", port=23),
-                Finding("nmap-vulners", "CRITICAL", "CVE-2021-36260 (CVSS 9.8)",
+                Finding("nmap-vuln", "HIGH", "NSE http-vuln-cve2021-36260 (CVE-2021-36260)",
                         "Command injection vulnerability in legacy IP camera web server.",
-                        "Upgrade camera firmware immediately or replace unsupported hardware.", port=80, cve_id="CVE-2021-36260", cvss=9.8),
+                        "Upgrade camera firmware immediately or replace unsupported hardware.", port=80, cve_id="CVE-2021-36260"),
                 Finding("vlan-audit", "MEDIUM", "Cross-VLAN Reachability to IoT Device (VLAN 20)",
                         "Scanner reached sensitive port(s) 23, 80 on VLAN 20 (IoT VLAN). Confirm inter-VLAN firewall policy is intentional.",
                         "Ensure inter-VLAN firewall rules only allow established/related return traffic from IoT to trusted VLANs.",
@@ -1602,7 +1798,7 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
             ],
         ),
         HostRecord(
-            ip="192.168.20.60",
+            ip="172.16.20.60",
             hostname="livingroom-tv.local",
             mac="3C:A0:67:77:66:55",
             vendor="LG Electronics",
@@ -1619,7 +1815,7 @@ def build_demo_dataset() -> Tuple[str, List[HostRecord], List[VlanInterfaceInfo]
         {
             "severity": "CLEAN",
             "title": "2 VLAN(s) Configured & Segmented",
-            "detail": "Main LAN (VLAN 10) and IoT VLAN (VLAN 20) separate personal devices from smart-home hardware.",
+            "detail": "Main LAN (VLAN 10, 192.168.10.0/24) and IoT VLAN (VLAN 20, 172.16.20.0/24) separate personal devices from smart-home hardware.",
             "remediation": "Verify firewall rules block IoT VLAN from initiating connections into VLAN 10.",
         }
     ]
@@ -1650,7 +1846,7 @@ def build_report_payload(
     )
 
     return {
-        "schema_version": "3.0",
+        "schema_version": "3.1",
         "subnet": subnet,
         "generated_at": scan_meta.get("generated_at", dt.datetime.now().isoformat(timespec="seconds")),
         "tools_used": scan_meta.get("tools_used", ["nmap"]),
@@ -1692,7 +1888,6 @@ def build_report_payload(
 def write_dashboard_outputs(
     payload: Dict[str, Any],
     output_dir: Path,
-    json_out: Optional[Path] = None,
 ) -> Tuple[Path, Path, Path]:
     """
     Write `network_inventory.json` and `report_data.js` into `output_dir`, copying the
@@ -1710,12 +1905,9 @@ def write_dashboard_outputs(
             if src.exists():
                 shutil.copy2(src, output_dir / name)
 
-    json_path = json_out.resolve() if json_out else (output_dir / "network_inventory.json")
-    json_path.parent.mkdir(parents=True, exist_ok=True)
-    json_text = json.dumps(payload, indent=2)
-    json_path.write_text(json_text, encoding="utf-8")
+    json_path = output_dir / "network_inventory.json"
+    json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    # Write `report_data.js` so `dashboard.html` works directly over `file://` without CORS issues
     data_js_path = output_dir / "report_data.js"
     safe_json = json.dumps(payload).replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     data_js_path.write_text(
@@ -1732,84 +1924,56 @@ def write_dashboard_outputs(
 # ---------------------------------------------------------------------------
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+
     parser = argparse.ArgumentParser(
-        description="Scan your home network (IPv4 + optional IPv6 & VLAN auditing) and populate the standalone dashboard."
+        description="Offline local-network scanner (IPv4 + IPv6 by default, optional --vlan and --deep) for the standalone dashboard."
     )
     parser.add_argument(
         "--target",
-        help="Private IPv4 RFC 1918 CIDR subnet to scan (e.g., 192.168.1.0/24). Auto-detected if omitted.",
+        help=f"Override auto-detected private IPv4 RFC 1918 subnet (max /{MAX_IPV4_PREFIX_LEN}, e.g., 192.168.1.0/24).",
     )
     parser.add_argument(
         "--fast",
         action="store_true",
-        help="Scan only the top 100 TCP ports per host (faster, less thorough).",
+        help="Faster scan (top 100 TCP ports instead of top 1000).",
     )
     parser.add_argument(
-        "--scan-ipv6",
+        "--no-ipv6",
         action="store_true",
-        help="Discover local IPv6 neighbors (NDP) and scan them with Nmap `-6` for services & IPv6 issues.",
+        help="Skip IPv6 neighbor discovery and scanning (IPv4 only).",
     )
     parser.add_argument(
-        "--ipv6-target",
-        help="Explicit IPv6 host or small prefix (<= /120) to scan in addition to NDP neighbors.",
+        "--vlan",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "Audit VLAN configuration & segmentation. Use bare `--vlan` to inspect local OS 802.1Q "
+            "interfaces, or pass `ID:CIDR[:Name],...` to also scan router-managed VLANs "
+            "(e.g., 10:192.168.10.0/24:Main,20:172.16.20.0/24:IoT)."
+        ),
     )
     parser.add_argument(
-        "--detect-vlans",
+        "--deep",
         action="store_true",
-        help="Inspect local OS 802.1Q VLAN interfaces and evaluate network segmentation posture.",
-    )
-    parser.add_argument(
-        "--vlans",
-        help="Comma-separated VLAN specs to scan/tag: ID:CIDR[:Name] (e.g., 10:192.168.10.0/24:Main,20:192.168.20.0/24:IoT).",
-    )
-    parser.add_argument(
-        "--expected-vlans",
-        help="Comma-separated VLAN IDs expected to be present (e.g., 10,20).",
-    )
-    parser.add_argument(
-        "--with-arp",
-        action="store_true",
-        help="Use arp-scan for additive Layer-2 host/MAC discovery (invokes `sudo arp-scan`).",
-    )
-    parser.add_argument(
-        "--interface",
-        help="Network interface for arp-scan and IPv6 link-local neighbor discovery (e.g., en0, eth0).",
-    )
-    parser.add_argument(
-        "--with-nuclei",
-        action="store_true",
-        help="Run safe Nuclei CVE/misconfig templates against discovered HTTP/HTTPS endpoints.",
-    )
-    parser.add_argument(
-        "--nvd-lookup",
-        action="store_true",
-        help="Query NIST NVD 2.0 API for CPEs detected by Nmap -sV (passive enrichment).",
-    )
-    parser.add_argument(
-        "--os-detect",
-        action="store_true",
-        help="Enable Nmap OS fingerprinting (-O; invokes `sudo nmap`).",
-    )
-    parser.add_argument(
-        "--nmap-timeout",
-        type=int,
-        default=900,
-        help="Maximum seconds allowed per Nmap execution (default: 900).",
-    )
-    parser.add_argument(
-        "--output-dir",
-        default=str(Path(__file__).resolve().parent),
-        help="Directory to write `report_data.js`, `network_inventory.json`, and dashboard assets.",
-    )
-    parser.add_argument(
-        "--json-out",
-        help="Optional custom output path for the JSON inventory file.",
+        help=(
+            "Privilege-separated deep scan: runs `sudo arp-scan`, unprivileged Nmap `-sV --script vuln`, "
+            "minimal `sudo nmap -O` on live IPs only, and offline rate-limited `nuclei` (if installed)."
+        ),
     )
     parser.add_argument(
         "--open",
         dest="open_browser",
         action="store_true",
-        help="Automatically open `dashboard.html` in your default browser.",
+        help="Automatically open `dashboard.html` in your default browser when done.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=str(Path(__file__).resolve().parent),
+        help="Directory for `network_inventory.json`, `report_data.js`, and dashboard assets.",
     )
     parser.add_argument(
         "--demo",
@@ -1821,27 +1985,41 @@ def main() -> int:
     if os.geteuid() == 0 and not args.demo:
         print(
             "[!] Warning: Running the entire Python script as root is unnecessary and discouraged.\n"
-            "    Run as your standard user instead; `--with-arp` and `--os-detect` will elevate only those commands."
+            "    Run as your standard user instead; `--deep` elevates only `arp-scan` and minimal `nmap -O`."
         )
 
     tools_used: List[str] = []
     vlans: List[VlanInterfaceInfo] = []
     segmentation_notes: List[Dict[str, str]] = []
-    ipv6_enabled = bool(args.scan_ipv6 or args.ipv6_target)
-    vlan_enabled = bool(args.detect_vlans or args.vlans or args.expected_vlans)
+    ipv6_enabled = not args.no_ipv6
+    vlan_enabled = args.vlan is not None
 
     if args.demo:
         subnet, hosts, vlans, segmentation_notes = build_demo_dataset()
-        tools_used = ["demo-data", "nmap (IPv4+IPv6 simulated)", "vlan-audit", "hygiene-baseline"]
+        tools_used = ["demo-data", "nmap-vuln (simulated)", "vlan-audit", "hygiene-baseline"]
         ipv6_enabled = True
         vlan_enabled = True
         print(f"[*] Generating v3 demo dataset for {subnet} ({len(hosts)} simulated devices, {len(vlans)} VLANs)...")
     else:
-        detected_subnet, gateway_ip, default_iface = detect_local_subnet_and_gateway()
+        local_ip, detected_subnet, gateway_ip, default_iface = detect_local_subnet_and_gateway()
         subnet = args.target or detected_subnet
         if not subnet:
             print("[!] Could not auto-detect your local subnet. Please pass --target (e.g., --target 192.168.1.0/24).")
             return 1
+
+        # If auto-detected subnet is broader than /22 (e.g., a /16 router DHCP mask), narrow to local /24
+        if not args.target and local_ip:
+            try:
+                auto_net = ipaddress.ip_network(subnet, strict=False)
+                if isinstance(auto_net, ipaddress.IPv4Network) and auto_net.prefixlen < MAX_IPV4_PREFIX_LEN:
+                    narrowed = str(ipaddress.IPv4Network(f"{local_ip}/24", strict=False))
+                    print(
+                        f"[!] Auto-detected subnet {subnet} is broader than /{MAX_IPV4_PREFIX_LEN}; "
+                        f"narrowing to local {narrowed} (pass --target to override)."
+                    )
+                    subnet = narrowed
+            except ValueError:
+                pass
 
         try:
             target_net = validate_private_target(subnet)
@@ -1850,19 +2028,46 @@ def main() -> int:
             print(f"[!] {exc}")
             return 1
 
-        # Parse expected VLANs & explicit VLAN specs
-        expected_vlan_ids: Optional[List[int]] = None
-        if args.expected_vlans:
-            try:
-                expected_vlan_ids = [int(x.strip()) for x in args.expected_vlans.split(",") if x.strip()]
-            except ValueError:
-                print("[!] Invalid --expected-vlans list; expected comma-separated integers (e.g., 10,20).")
-                return 1
-
+        # Plan all visible steps upfront
+        planned_steps: List[str] = []
         if vlan_enabled:
+            planned_steps.append("VLAN inspection")
+        if args.deep:
+            planned_steps.append("sudo arp-scan (L2 discovery)")
+        planned_steps.append(f"Unprivileged IPv4 Nmap ({'top 100' if args.fast else 'top 1000'} ports + local vuln)")
+        if args.deep:
+            planned_steps.append("Minimal sudo nmap -O (live IPs only)")
+        if ipv6_enabled:
+            planned_steps.append("IPv6 NDP + unprivileged Nmap -6")
+        planned_steps.append("Hygiene & risk analysis")
+        if args.deep:
+            planned_steps.append(f"Offline Nuclei (<= {NUCLEI_RATE_LIMIT_PER_HOST} req/s/host)")
+
+        print(f"[*] Target subnet : {subnet}" + (f" (gateway: {gateway_ip})" if gateway_ip else ""))
+        print(
+            f"[*] Scan mode     : {'DEEP' if args.deep else 'STANDARD'}{' (fast)' if args.fast else ''} | "
+            f"IPv6: {'ON' if ipv6_enabled else 'OFF'} | VLAN: {'ON' if vlan_enabled else 'OFF'} | External calls: NONE"
+        )
+        print(f"[*] Planned steps : {' -> '.join(planned_steps)}")
+
+        sudo_ready = False
+        if args.deep:
+            sudo_ready = _preauth_sudo()
+
+        step_num = 0
+        total_steps = len(planned_steps)
+
+        def next_step(label: str) -> None:
+            nonlocal step_num
+            step_num += 1
+            print(f"\n[{step_num}/{total_steps}] {label}...", flush=True)
+
+        # Step: Optional VLAN inspection
+        if vlan_enabled:
+            next_step("Inspecting local 802.1Q VLAN interfaces & specs")
             vlans.extend(detect_local_vlan_interfaces())
             try:
-                configured_vlans = parse_vlan_specs(args.vlans or "")
+                configured_vlans = parse_vlan_specs(args.vlan or "")
             except ValueError as exc:
                 print(f"[!] {exc}")
                 return 1
@@ -1871,9 +2076,9 @@ def main() -> int:
                 if cv.vlan_id not in existing_vids:
                     vlans.append(cv)
                     existing_vids.add(cv.vlan_id)
+            print(f"[+] VLAN interfaces/specs tracked: {len(vlans)}")
             tools_used.append("vlan-audit")
 
-        # Determine if primary target_net matches a known VLAN
         primary_vlan_id: Optional[int] = None
         primary_vlan_name = ""
         for v in vlans:
@@ -1882,31 +2087,34 @@ def main() -> int:
                 primary_vlan_name = v.name
                 break
 
-        # Optional Layer-2 ARP discovery
+        # Step: Optional Layer-2 ARP discovery (--deep)
         arp_map: Dict[str, Tuple[str, str]] = {}
-        if args.with_arp:
-            try:
-                arp_map = run_arp_scan(args.interface or default_iface, use_sudo=True)
-            except ValueError as exc:
-                print(f"[!] {exc}")
-                return 1
-            if arp_map:
-                tools_used.append("arp-scan")
+        if args.deep:
+            next_step("Running Layer-2 ARP discovery (`sudo arp-scan`)")
+            if sudo_ready:
+                try:
+                    arp_map = run_arp_scan(default_iface, use_sudo=True)
+                except ValueError as exc:
+                    print(f"[!] {exc}")
+                    return 1
+                if arp_map:
+                    tools_used.append("arp-scan")
+            else:
+                print("[!] Skipping sudo arp-scan because sudo authentication was not completed.")
 
-        # Primary IPv4 Nmap scan
+        # Step: Primary IPv4 Nmap scan (ALWAYS unprivileged — no NSE scripts as root!)
+        next_step(f"Running unprivileged IPv4 Nmap scan + local `vuln` scripts on {subnet}")
         try:
             xml_data = run_nmap_scan(
                 target_net=target_net,
                 fast=args.fast,
-                enable_os=args.os_detect,
                 extra_ips=list(arp_map.keys()) if arp_map else None,
-                timeout_sec=args.nmap_timeout,
             )
         except RuntimeError as exc:
             print(f"[!] {exc}")
             return 1
 
-        tools_used.append("nmap-ipv4")
+        tools_used.append("nmap-ipv4-vuln")
         hosts = parse_nmap_xml(
             xml_data,
             gateway_ip=gateway_ip,
@@ -1914,6 +2122,7 @@ def main() -> int:
             vlan_id=primary_vlan_id,
             vlan_name=primary_vlan_name,
         )
+        print(f"[+] IPv4 Nmap discovered {len(hosts)} active host(s).")
 
         # Scan additional VLAN subnets if configured or OS-detected
         known_ips = {h.ip for h in hosts}
@@ -1922,13 +2131,8 @@ def main() -> int:
                 continue
             try:
                 v_net = validate_private_target(v.subnet)
-                print(f"[*] Scanning VLAN {v.vlan_id} ({v.name}): {v_net}")
-                v_xml = run_nmap_scan(
-                    target_net=v_net,
-                    fast=args.fast,
-                    enable_os=args.os_detect,
-                    timeout_sec=args.nmap_timeout,
-                )
+                print(f"[*] Scanning additional VLAN {v.vlan_id} ({v.name}): {v_net}")
+                v_xml = run_nmap_scan(target_net=v_net, fast=args.fast)
                 v_hosts = parse_nmap_xml(
                     v_xml,
                     gateway_ip=gateway_ip,
@@ -1943,12 +2147,15 @@ def main() -> int:
             except (ValueError, RuntimeError) as exc:
                 print(f"[!] Skipping VLAN {v.vlan_id} ({v.subnet}): {exc}")
 
-        # Merge MAC/vendor info from arp-scan and add quiet L2-only hosts inside RFC 1918
+        # Merge MAC/vendor from arp-scan (--deep) and unprivileged OS ARP cache (always)
+        os_arp_macs = read_os_arp_cache()
         for h in hosts:
             if h.ip in arp_map:
                 mac, vendor = arp_map[h.ip]
                 h.mac = h.mac or mac
                 h.vendor = h.vendor or vendor
+            if not h.mac and h.ip in os_arp_macs:
+                h.mac = os_arp_macs[h.ip]
         for ip, (mac, vendor) in arp_map.items():
             if ip not in known_ips:
                 try:
@@ -1968,30 +2175,39 @@ def main() -> int:
                     )
                     known_ips.add(ip)
 
-        # Optional IPv6 discovery & scanning
-        if ipv6_enabled:
-            ndp_map = discover_ipv6_neighbors(args.interface or default_iface)
-            v6_targets: List[str] = list(ndp_map.keys())
-            if args.ipv6_target:
-                try:
-                    v6_net = validate_ipv6_target(args.ipv6_target)
-                    v6_targets.append(str(v6_net))
-                except ValueError as exc:
-                    print(f"[!] {exc}")
-                    return 1
+        # Step: Minimal privileged OS detection pass (--deep, live IPv4 IPs only, ZERO NSE scripts)
+        if args.deep:
+            next_step("Running minimal OS fingerprinting (`sudo nmap -O` on live hosts only)")
+            if sudo_ready:
+                live_v4_ips = [h.ip for h in hosts if ":" not in h.ip]
+                os_map = run_nmap_os_detect(live_v4_ips)
+                if os_map:
+                    tools_used.append("nmap-os-detect")
+                    for h in hosts:
+                        if h.ip in os_map:
+                            os_g, mac, vendor = os_map[h.ip]
+                            h.os_guess = h.os_guess or os_g
+                            h.mac = h.mac or mac
+                            h.vendor = h.vendor or vendor
+            else:
+                print("[!] Skipping sudo nmap -O because sudo authentication was not completed.")
 
-            print(f"[+] IPv6 neighbor discovery found {len(ndp_map)} local IPv6 address(es).")
+        # Step: IPv6 discovery & scanning (enabled by default unless --no-ipv6)
+        if ipv6_enabled:
+            next_step("Discovering local IPv6 neighbors (NDP) and scanning with Nmap `-6`")
+            ndp_map = discover_ipv6_neighbors(default_iface)
+            v6_targets = sorted(set(ndp_map.keys()))
+            print(f"[+] IPv6 neighbor discovery found {len(v6_targets)} local IPv6 address(es).")
             if v6_targets:
-                v6_xml = run_nmap_ipv6_scan(
-                    ipv6_targets=sorted(set(v6_targets)),
-                    fast=args.fast,
-                    timeout_sec=min(args.nmap_timeout, 600),
-                )
+                v6_xml = run_nmap_ipv6_scan(ipv6_targets=v6_targets, fast=args.fast)
                 v6_hosts = parse_nmap_xml(v6_xml, ip_version="ipv6") if v6_xml else []
                 merge_ipv6_into_hosts(hosts, v6_hosts, ndp_map)
-                tools_used.append("nmap-ipv6")
+                tools_used.append("nmap-ipv6-vuln")
+            else:
+                print("[*] No active IPv6 neighbors in local NDP cache; skipping Nmap `-6`.")
 
-        # Classify devices & run defensive hygiene / IPv6 / VLAN checks
+        # Step: Classify devices & run hygiene / IPv6 / VLAN checks
+        next_step("Running device classification, hygiene, and protocol security checks")
         for h in hosts:
             h.device_type = classify_device(h)
         apply_hygiene_checks(hosts)
@@ -2005,19 +2221,15 @@ def main() -> int:
             segmentation_notes = apply_vlan_segmentation_checks(
                 hosts=hosts,
                 vlan_infos=vlans,
-                expected_vlan_ids=expected_vlan_ids,
                 primary_vlan_id=primary_vlan_id,
             )
 
-        if args.nvd_lookup:
-            print("[*] Enriching discovered CPEs via NIST NVD 2.0 API...")
-            enrich_with_nvd_api(hosts)
-            tools_used.append("nvd-api")
-
-        if args.with_nuclei:
+        # Step: Offline per-host rate-limited Nuclei (--deep only)
+        if args.deep:
+            next_step(f"Running offline Nuclei web/IoT checks (<= {NUCLEI_RATE_LIMIT_PER_HOST} req/s per device)")
             run_nuclei_scan(hosts)
             if shutil.which("nuclei"):
-                tools_used.append("nuclei")
+                tools_used.append("nuclei-offline")
 
     payload = build_report_payload(
         subnet=subnet,
@@ -2036,7 +2248,6 @@ def main() -> int:
     dashboard_path, data_js_path, json_path = write_dashboard_outputs(
         payload=payload,
         output_dir=Path(args.output_dir),
-        json_out=Path(args.json_out) if args.json_out else None,
     )
 
     crit_high = sum(
@@ -2047,7 +2258,7 @@ def main() -> int:
     print(f"    IPv6-capable hosts : {sum(1 for h in hosts if h.ipv6_addresses)}")
     print(f"    VLANs tracked      : {len(vlans)}")
     print(f"    Critical/High items: {crit_high}")
-    print(f"    Dashboard (HTML)   : {dashboard_path}")
+    print(f"    Dashboard link     : {dashboard_path.as_uri()}")
     print(f"    Dashboard data JS  : {data_js_path}")
     print(f"    JSON inventory     : {json_path}")
 
@@ -2061,4 +2272,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\n[!] Scan interrupted by user (Ctrl+C). Exiting cleanly.", flush=True)
+        sys.exit(130)
